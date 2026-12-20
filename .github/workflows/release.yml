@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Universal Release Binaries (arm64 + x86_64)
+        run: |
+          swift build -c release --arch arm64 --arch x86_64
+          BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
+          mkdir -p dist/bin dist/libexec
+          cp "$BIN_DIR/spotpinyin" dist/bin/spotpinyin
+          cp "$BIN_DIR/SpotPinyinLauncher" dist/libexec/SpotPinyinLauncher
+          cp LICENSE README.md README.zh-CN.md dist/
+          codesign --force --sign - dist/bin/spotpinyin
+          codesign --force --sign - dist/libexec/SpotPinyinLauncher
+          tar -C dist -czf spotpinyin-macos-universal.tar.gz bin libexec LICENSE README.md README.zh-CN.md
+          shasum -a 256 spotpinyin-macos-universal.tar.gz > spotpinyin-macos-universal.tar.gz.sha256
+          cat spotpinyin-macos-universal.tar.gz.sha256
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            spotpinyin-macos-universal.tar.gz
+            spotpinyin-macos-universal.tar.gz.sha256
+          generate_release_notes: true

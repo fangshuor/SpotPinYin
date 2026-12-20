@@ -3,7 +3,7 @@ class Spotpinyin < Formula
   homepage "https://github.com/kevin/spotpinyin"
   url "https://github.com/kevin/spotpinyin/releases/download/v0.2.0/spotpinyin-macos-universal.tar.gz"
   version "0.2.0"
-  sha256 "9027b62fd5c3842c632114c23057d35552d61450f53b5c59f589aa273efc692c"
+  sha256 "6767e1c573a682cc80c939b011bc0ee67a8e278cdfd9963efd90748d5d387090"
   license "MIT"
 
   depends_on :macos

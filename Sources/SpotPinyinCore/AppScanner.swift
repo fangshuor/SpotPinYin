@@ -166,10 +166,10 @@ public struct AppScanner: Sendable {
             return nil
         }
 
-        // Reject non-APPL bundle package types if explicitly declared as something else (e.g. BNDL, FMWK, XPC!)
+        // Reject non-application plugin/framework bundle types (note: macOS /System/Applications/Passwords.app uses "XPC!")
+        let rejectedPackageTypes: Set<String> = ["BNDL", "FMWK", "KEXT"]
         if let pkgType = (plist["CFBundlePackageType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !pkgType.isEmpty,
-           pkgType != "APPL" {
+           rejectedPackageTypes.contains(pkgType.uppercased()) {
             return nil
         }
 

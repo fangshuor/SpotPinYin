@@ -47,13 +47,17 @@ public enum LocalizationReader {
             let stringsURL = resourcesURL
                 .appendingPathComponent("\(locale).lproj", isDirectory: true)
                 .appendingPathComponent("InfoPlist.strings")
-            guard fm.fileExists(atPath: stringsURL.path),
-                  let data = try? Data(contentsOf: stringsURL),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                  let name = extractBundleTitle(from: plist) else {
-                continue
+            guard fm.fileExists(atPath: stringsURL.path) else { continue }
+            let parsedDict: [String: Any]?
+            if let data = try? Data(contentsOf: stringsURL),
+               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+                parsedDict = plist
+            } else {
+                parsedDict = NSDictionary(contentsOf: stringsURL) as? [String: Any]
             }
-            return name
+            if let dict = parsedDict, let name = extractBundleTitle(from: dict) {
+                return name
+            }
         }
 
         return nil

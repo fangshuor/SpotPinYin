@@ -57,6 +57,7 @@ enum SpotPinyinCLI {
         let store = ConfigStore()
         let config = try store.loadConfig()
         let includeSystem = flags.boolOverride(trueFlag: "--system", falseFlag: "--no-system") ?? config.includeSystemApps
+        let includeEnglishIME = flags.boolOverride(trueFlag: "--english-ime", falseFlag: "--no-english-ime") ?? config.includeEnglishIMEApps
         let naming = try flags.namingStyle() ?? config.namingStyle
         let outputDir = store.resolveOutputDirectory(config: config, cliOverride: flags.value(for: "--output-dir"))
 
@@ -66,7 +67,12 @@ enum SpotPinyinCLI {
             excludedOutputDirectory: outputDir,
             extraDirectories: config.additionalScanDirectories
         )
-        let plans = engine.buildPlans(apps: apps, config: config, namingStyleOverride: naming)
+        let plans = engine.buildPlans(
+            apps: apps,
+            config: config,
+            namingStyleOverride: naming,
+            includeEnglishIMEOverride: includeEnglishIME
+        )
 
         if flags.has("--json") {
             let encoder = JSONEncoder()
@@ -84,7 +90,7 @@ enum SpotPinyinCLI {
         let headers = ["Original App", "Chinese Name", "Proxy App", "Full Pinyin", "Initials", "Extra Aliases"]
         let rows: [[String]] = plans.map { plan in
             let extras = plan.alternateNames.filter {
-                $0 != plan.fullPinyin && $0 != plan.initials && !$0.contains(" ")
+                $0 != plan.fullPinyin && $0 != plan.initials && !$0.contains(" ") && !$0.contains(ChineseIMESegmenter.sixPerEmSpace)
             }
             return [
                 plan.app.spotlightDisplayName,
@@ -104,6 +110,7 @@ enum SpotPinyinCLI {
         let store = ConfigStore()
         let config = try store.loadConfig()
         let includeSystem = flags.boolOverride(trueFlag: "--system", falseFlag: "--no-system")
+        let includeEnglishIME = flags.boolOverride(trueFlag: "--english-ime", falseFlag: "--no-english-ime")
         let naming = try flags.namingStyle()
         let outputOverride = flags.value(for: "--output-dir")
         let dryRun = flags.has("--dry-run")
@@ -115,6 +122,7 @@ enum SpotPinyinCLI {
             config: config,
             outputDirectoryOverride: outputOverride,
             includeSystemOverride: includeSystem,
+            includeEnglishIMEOverride: includeEnglishIME,
             namingStyleOverride: naming,
             dryRun: dryRun,
             force: force
@@ -364,6 +372,9 @@ enum SpotPinyinCLI {
         if let zhFull = res.pureChineseFullPinyin {
             print("Chinese Only: \(zhFull) (\(res.pureChineseInitials ?? "-"))")
         }
+        let imePreview = ChineseIMESegmenter.generateIMEVariants(for: res.fullPinyin.isEmpty ? text : res.fullPinyin)
+            .filter { !$0.contains(ChineseIMESegmenter.sixPerEmSpace) }
+        print("IME Splits:   \(imePreview.isEmpty ? "-" : imePreview.joined(separator: " | ")) (+ U+2006 Six-Per-Em Space)")
         print("Dict Aliases: \(res.dictionaryAliases.isEmpty ? "-" : res.dictionaryAliases.joined(separator: ", "))")
     }
 
@@ -421,8 +432,9 @@ enum SpotPinyinCLI {
           version                  Print version information
 
         OPTIONS:
-          --system / --no-system   Include or exclude /System/Applications localized Chinese names
-          --naming <style>         Proxy naming style: auto (default, zero-duplicate), pinyin, chinese
+          --system / --no-system         Include or exclude /System/Applications localized Chinese names
+          --english-ime / --no-english-ime  Also create Chinese-IME pre-edit bridges for pure-English apps
+          --naming <style>               Proxy naming style: auto (default, zero-duplicate), pinyin, chinese
           --output-dir <dir>       Custom proxy bundle directory (default: ~/Applications/SpotPinyin)
           --dry-run                Preview changes without writing or deleting files
           --force                  Rebuild all proxy bundles even if unchanged

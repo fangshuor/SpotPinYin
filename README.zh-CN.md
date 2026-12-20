@@ -34,6 +34,9 @@
    - 同时支持第三方应用的 `zh-Hans.lproj/InfoPlist.strings` 与现代 macOS 系统应用的二进制编译表 `InfoPlist.loctable`，完整解锁英文 macOS 下的中文系统应用拼音搜索。
 5. **四层多音字与混合词条拼音引擎**
    - 内置 75+ 款主流中文 Mac 应用词典 + 120+ 条上下文词组级多音字规则（自动修正 `网易云音乐 → wangyiyunyinyue`、`重庆银行 → chongqingyinhang`、`高德地图 → gaodeditu`、`调度中心 → diaoduzhongxin`、`便笺 → bianjian / bianqian`），并支持 `ü → v` 键盘输入变体（如 `绿洲` 同时支持 `lvzhou` 与 `luzhou`）及中英混排提取（如 `iPhone镜像` 同时支持 `iphonejingxiang` 与 `jingxiang` / `jx`）。
+6. **中文输入法候选框预编辑分词空格容错（`U+2006` Six-Per-Em Space）**
+   - 在 macOS 原生简体拼音（`SCIM.ITABC`）未切换英文、候选框悬停时，输入法会在音节间自动插入 `U+2006`（六分之一空格，如 `bi li bi li`、`b l b l`、`sa fa ri`、`ch r o me`），导致原生 Spotlight 失配。
+   - SpotPinyin 内置 [ChineseIMESegmenter.swift](./Sources/SpotPinyinCore/ChineseIMESegmenter.swift) 模拟中文输入法最大正向音节切分及输入中途前缀态，自动注入 `U+0020` 与 `U+2006` 双编码别名；还可通过 `spotpinyin sync --english-ime` 为纯英文应用（如 `Chrome`、`Cursor`、`Telegram`）一键开启中文输入法直搜兼容。
 
 ---
 

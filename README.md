@@ -101,6 +101,7 @@ SpotPinyin layers:
 2. **Curated dictionary** of 75+ popular Chinese macOS applications (`Sources/SpotPinyinCore/BuiltinDictionary.swift`)
 3. **120+ context-aware phrase polyphone rules** (`音乐 → yin yue`, `银行 → yin hang`, `地图 → di tu`, `重庆 → chong qing`, `调度 → diao du`, `便笺 → bian jian`, etc.)
 4. **Native `CFStringTransform` + `ü → v` keyboard variant generation** (e.g. `绿洲` matches both `luzhou` and `lvzhou`)
+5. **Chinese IME pre-edit `U+2006` (Six-Per-Em Space) tolerance**: When macOS Simplified Pinyin (`SCIM.ITABC`) is active, its floating candidate bar injects `U+2006` syllable separators (`bi li bi li`, `b l b l`, `sa fa ri`, `ch r o me`) into Spotlight's search field. SpotPinyin simulates Mandarin IME segmentation and writes both `U+0020` and `U+2006` variants—plus optional `--english-ime` support for pure-English apps (`Chrome`, `Cursor`, `Telegram`).
 
 Test any string directly:
 

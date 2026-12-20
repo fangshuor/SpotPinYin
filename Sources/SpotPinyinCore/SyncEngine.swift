@@ -26,7 +26,7 @@ public struct SyncSummary: Equatable, Sendable {
 }
 
 public struct SyncEngine: Sendable {
-    public static let generatorSchemaVersion = "v1"
+    public static let generatorSchemaVersion = "v2-ime-u2006"
 
     public let scanner: AppScanner
     public let pinyinEngine: PinyinEngine
@@ -69,9 +69,11 @@ public struct SyncEngine: Sendable {
     public func buildPlans(
         apps: [DiscoveredApp],
         config: UserConfig,
-        namingStyleOverride: ProxyNamingStyle? = nil
+        namingStyleOverride: ProxyNamingStyle? = nil,
+        includeEnglishIMEOverride: Bool? = nil
     ) -> [AppAliasPlan] {
         let style = namingStyleOverride ?? config.namingStyle
+        let includeEnglishIME = includeEnglishIMEOverride ?? config.includeEnglishIMEApps
         var plans: [AppAliasPlan] = []
         var usedBundleNamesLower = Set<String>()
 
@@ -87,8 +89,10 @@ public struct SyncEngine: Sendable {
                 ?? app.effectiveChineseName
                 ?? chineseFromUserAlias
 
-            // Only build a proxy if the app has a Chinese name/localization OR explicit user aliases
-            guard chineseName != nil || !userAliases.isEmpty else {
+            let isPureEnglishIMEBridge = (chineseName == nil && userAliases.isEmpty && includeEnglishIME && ChineseIMESegmenter.needsEnglishIMEBridge(app.spotlightDisplayName))
+
+            // Build a proxy if the app has a Chinese name/localization, explicit user aliases, or qualifies for English IME bridge
+            guard chineseName != nil || !userAliases.isEmpty || isPureEnglishIMEBridge else {
                 continue
             }
 
@@ -104,17 +108,21 @@ public struct SyncEngine: Sendable {
             let originalIsChinese = StringHelpers.containsChinese(originalIndexedDisplay)
 
             let baseCandidateName: String
-            switch style {
-            case .auto:
-                if originalIsChinese {
+            if isPureEnglishIMEBridge {
+                baseCandidateName = originalIndexedDisplay
+            } else {
+                switch style {
+                case .auto:
+                    if originalIsChinese {
+                        baseCandidateName = conversion.titleCasePinyin.isEmpty ? app.filesystemName : conversion.titleCasePinyin
+                    } else {
+                        baseCandidateName = chineseName ?? (conversion.titleCasePinyin.isEmpty ? app.filesystemName : conversion.titleCasePinyin)
+                    }
+                case .pinyin:
                     baseCandidateName = conversion.titleCasePinyin.isEmpty ? app.filesystemName : conversion.titleCasePinyin
-                } else {
-                    baseCandidateName = chineseName ?? (conversion.titleCasePinyin.isEmpty ? app.filesystemName : conversion.titleCasePinyin)
+                case .chinese:
+                    baseCandidateName = chineseName ?? app.spotlightDisplayName
                 }
-            case .pinyin:
-                baseCandidateName = conversion.titleCasePinyin.isEmpty ? app.filesystemName : conversion.titleCasePinyin
-            case .chinese:
-                baseCandidateName = chineseName ?? app.spotlightDisplayName
             }
 
             var proxyName = StringHelpers.sanitizeFilename(baseCandidateName)
@@ -133,31 +141,60 @@ public struct SyncEngine: Sendable {
 
             // Assemble search keywords for CFBundleAlternateNames
             var rawKeywords: [String] = []
-            if !conversion.fullPinyin.isEmpty {
-                rawKeywords.append(conversion.fullPinyin)
-            }
-            if !conversion.initials.isEmpty && conversion.initials.count >= 2 {
-                rawKeywords.append(conversion.initials)
-            }
-            rawKeywords.append(contentsOf: conversion.prefixes)
-            if let zhFull = conversion.pureChineseFullPinyin {
-                rawKeywords.append(zhFull)
-            }
-            if let zhInit = conversion.pureChineseInitials {
-                rawKeywords.append(zhInit)
-            }
-            if conversion.syllables.count >= 2 {
-                rawKeywords.append(conversion.spacedPinyin)
-            }
-            rawKeywords.append(contentsOf: conversion.dictionaryAliases)
-            rawKeywords.append(contentsOf: userAliases)
+            if isPureEnglishIMEBridge {
+                rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: originalIndexedDisplay))
+                if app.filesystemName.lowercased() != originalIndexedDisplay.lowercased() {
+                    rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: app.filesystemName))
+                }
+            } else {
+                if !conversion.fullPinyin.isEmpty {
+                    rawKeywords.append(conversion.fullPinyin)
+                }
+                if !conversion.initials.isEmpty && conversion.initials.count >= 2 {
+                    rawKeywords.append(conversion.initials)
+                }
+                rawKeywords.append(contentsOf: conversion.prefixes)
+                if let zhFull = conversion.pureChineseFullPinyin {
+                    rawKeywords.append(zhFull)
+                }
+                if let zhInit = conversion.pureChineseInitials {
+                    rawKeywords.append(zhInit)
+                }
+                rawKeywords.append(contentsOf: conversion.dictionaryAliases)
+                rawKeywords.append(contentsOf: userAliases)
 
-            // If proxy bundle name is Pinyin (e.g. --naming pinyin on English macOS for WeChat -> Weixin.app),
-            // include the Chinese name ("微信") in CFBundleAlternateNames ONLY when the original app isn't already indexed under that Chinese name.
-            if let zh = chineseName,
-               zh.lowercased() != originalIndexedDisplay.lowercased(),
-               zh.lowercased() != proxyName.lowercased() {
-                rawKeywords.append(zh)
+                // Chinese IME candidate-box pre-edit variants (both U+0020 and U+2006 Six-Per-Em Space):
+                // 1) Known syllables (e.g. "bi li bi li" + "bi li bi li")
+                rawKeywords.append(contentsOf: ChineseIMESegmenter.formatKnownSyllables(conversion.syllables))
+                // 2) Greedy & ambiguous Pinyin IME splits (e.g. "xi an yu", "fan gan")
+                if !conversion.fullPinyin.isEmpty {
+                    rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: conversion.fullPinyin))
+                }
+                // 3) Initials typed while Chinese IME is active (e.g. "b l b l", "w x", "h d j s q", "sh z s")
+                if conversion.initials.count >= 2 {
+                    rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: conversion.initials))
+                }
+                if let zhInit = conversion.pureChineseInitials, zhInit.count >= 2 {
+                    rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: zhInit))
+                }
+                // 4) English/ASCII aliases & original English app name typed while Chinese IME is active
+                // (e.g. "alipay" -> "a li pa y", "WeChat" -> "w e cha t" / "we cha t", "Safari" -> "sa fa ri")
+                // Note: since IME-split strings contain spaces, they never collide with unspaced English searches!
+                var asciiCandidates = conversion.dictionaryAliases + userAliases
+                if !originalIsChinese {
+                    asciiCandidates.append(originalIndexedDisplay)
+                }
+                for candidate in asciiCandidates where candidate.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                    rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: candidate))
+                }
+
+                // If proxy bundle name is Pinyin (e.g. --naming pinyin on English macOS for WeChat -> Weixin.app),
+                // include the Chinese name ("微信") in CFBundleAlternateNames ONLY when the original app isn't already indexed under that Chinese name.
+                if let zh = chineseName,
+                   zh.lowercased() != originalIndexedDisplay.lowercased(),
+                   zh.lowercased() != proxyName.lowercased() {
+                    rawKeywords.append(zh)
+                }
             }
 
             // Never duplicate keywords that already match the original app's Spotlight display name or existing alternate names
@@ -219,6 +256,7 @@ public struct SyncEngine: Sendable {
         config: UserConfig,
         outputDirectoryOverride: String? = nil,
         includeSystemOverride: Bool? = nil,
+        includeEnglishIMEOverride: Bool? = nil,
         namingStyleOverride: ProxyNamingStyle? = nil,
         dryRun: Bool = false,
         force: Bool = false
@@ -231,7 +269,12 @@ public struct SyncEngine: Sendable {
             excludedOutputDirectory: outputDir,
             extraDirectories: config.additionalScanDirectories
         )
-        let plans = buildPlans(apps: apps, config: config, namingStyleOverride: namingStyleOverride)
+        let plans = buildPlans(
+            apps: apps,
+            config: config,
+            namingStyleOverride: namingStyleOverride,
+            includeEnglishIMEOverride: includeEnglishIMEOverride
+        )
         return try applyPlans(plans, outputDirectory: outputDir, dryRun: dryRun, force: force)
     }
 

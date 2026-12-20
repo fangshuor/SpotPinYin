@@ -94,8 +94,19 @@ public struct AppScanner: Sendable {
     }
 
     public func inspectAppBundle(at url: URL, resolvedURL: URL? = nil) -> DiscoveredApp? {
-        let targetURL = resolvedURL ?? url.resolvingSymlinksInPath().standardizedFileURL
-        let infoPlistURL = targetURL.appendingPathComponent("Contents/Info.plist")
+        let fm = FileManager.default
+        let resolved = resolvedURL ?? url.resolvingSymlinksInPath().standardizedFileURL
+        // Prefer reading via `url` if `resolved` overshoots a macOS Cryptex firmlink (e.g. /Applications/Safari.app)
+        let bundleRoot: URL
+        if fm.fileExists(atPath: resolved.appendingPathComponent("Contents/Info.plist").path) {
+            bundleRoot = resolved
+        } else if fm.fileExists(atPath: url.appendingPathComponent("Contents/Info.plist").path) {
+            bundleRoot = url
+        } else {
+            return nil
+        }
+
+        let infoPlistURL = bundleRoot.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: infoPlistURL),
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
               let bundleID = (plist["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -106,7 +117,7 @@ public struct AppScanner: Sendable {
         let fsName = url.deletingPathExtension().lastPathComponent
         let plistName = (plist["CFBundleName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let plistDisplayName = (plist["CFBundleDisplayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let zhName = LocalizationReader.readSimplifiedChineseAppName(bundleURL: targetURL)
+        let zhName = LocalizationReader.readSimplifiedChineseAppName(bundleURL: bundleRoot)
         let version = (plist["CFBundleShortVersionString"] as? String) ?? (plist["CFBundleVersion"] as? String)
         let iconFile = (plist["CFBundleIconFile"] as? String) ?? (plist["CFBundleIconName"] as? String)
 
@@ -114,7 +125,7 @@ public struct AppScanner: Sendable {
         var spotlightDisplay = fsName
 
         if let mdItem = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL)
-            ?? MDItemCreateWithURL(kCFAllocatorDefault, targetURL as CFURL) {
+            ?? MDItemCreateWithURL(kCFAllocatorDefault, bundleRoot as CFURL) {
             if let mdDisplay = MDItemCopyAttribute(mdItem, kMDItemDisplayName) as? String,
                !mdDisplay.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 spotlightDisplay = mdDisplay
@@ -126,7 +137,7 @@ public struct AppScanner: Sendable {
             }
         }
 
-        let isSystem = targetURL.path.hasPrefix("/System/")
+        let isSystem = resolved.path.hasPrefix("/System/") || bundleID.hasPrefix("com.apple.Safari")
 
         return DiscoveredApp(
             bundleURL: url,

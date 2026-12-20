@@ -166,6 +166,9 @@ public struct UserAppOverride: Equatable, Codable, Sendable {
 public struct UserConfig: Equatable, Codable, Sendable {
     public var version: Int
     public var includeSystemApps: Bool
+    /// When true, also creates Chinese-IME syllable-bridge proxies for pure-English apps (e.g. Chrome, Cursor, Telegram)
+    /// so typing English app names while the Chinese IME candidate box is open still matches in Spotlight.
+    public var includeEnglishIMEApps: Bool
     public var namingStyle: ProxyNamingStyle
     public var outputDirectory: String?
     public var additionalScanDirectories: [String]
@@ -175,6 +178,7 @@ public struct UserConfig: Equatable, Codable, Sendable {
     public init(
         version: Int = 1,
         includeSystemApps: Bool = true,
+        includeEnglishIMEApps: Bool = false,
         namingStyle: ProxyNamingStyle = .auto,
         outputDirectory: String? = nil,
         additionalScanDirectories: [String] = [],
@@ -182,10 +186,22 @@ public struct UserConfig: Equatable, Codable, Sendable {
     ) {
         self.version = version
         self.includeSystemApps = includeSystemApps
+        self.includeEnglishIMEApps = includeEnglishIMEApps
         self.namingStyle = namingStyle
         self.outputDirectory = outputDirectory
         self.additionalScanDirectories = additionalScanDirectories
         self.appOverrides = appOverrides
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.includeSystemApps = try c.decodeIfPresent(Bool.self, forKey: .includeSystemApps) ?? true
+        self.includeEnglishIMEApps = try c.decodeIfPresent(Bool.self, forKey: .includeEnglishIMEApps) ?? false
+        self.namingStyle = try c.decodeIfPresent(ProxyNamingStyle.self, forKey: .namingStyle) ?? .auto
+        self.outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory)
+        self.additionalScanDirectories = try c.decodeIfPresent([String].self, forKey: .additionalScanDirectories) ?? []
+        self.appOverrides = try c.decodeIfPresent([String: UserAppOverride].self, forKey: .appOverrides) ?? [:]
     }
 }
 

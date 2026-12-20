@@ -14,7 +14,7 @@ public struct DictionaryAppEntry: Equatable, Sendable {
 }
 
 public enum BuiltinDictionary {
-    /// Exact Chinese app name -> verified syllables and colloquial aliases.
+    /// Exact Simplified Chinese app name -> verified syllables, brand abbreviations, and colloquial aliases.
     public static let appsByChineseName: [String: DictionaryAppEntry] = [
         // Video, Music & Social
         "哔哩哔哩": DictionaryAppEntry("bi li bi li", aliases: ["bili", "b站", "哔站"]),
@@ -24,51 +24,51 @@ public enum BuiltinDictionary {
         "微信读书": DictionaryAppEntry("wei xin du shu", aliases: ["weread"]),
         "微信输入法": DictionaryAppEntry("wei xin shu ru fa", aliases: ["wetype"]),
         "小红书": DictionaryAppEntry("xiao hong shu", aliases: ["rednote", "xiaohong"]),
-        "网易云音乐": DictionaryAppEntry("wang yi yun yin yue", aliases: ["wangyi", "netease", "cloudmusic", "yunyinyue"]),
-        "QQ音乐": DictionaryAppEntry("qq yin yue", aliases: ["qqmusic", "yinyue"]),
-        "酷狗音乐": DictionaryAppEntry("ku gou yin yue", aliases: ["kugou"]),
-        "酷我音乐": DictionaryAppEntry("ku wo yin yue", aliases: ["kuwo"]),
-        "汽水音乐": DictionaryAppEntry("qi shui yin yue", aliases: ["qishui"]),
-        "腾讯视频": DictionaryAppEntry("teng xun shi pin", aliases: ["qqvideo"]),
+        "网易云音乐": DictionaryAppEntry("wang yi yun yin yue", aliases: ["wyy", "wyymusic", "wangyi", "netease", "cloudmusic", "yunyinyue"]),
+        "QQ音乐": DictionaryAppEntry("qq yin yue", aliases: ["qqyy", "qqmusic", "yinyue"]),
+        "酷狗音乐": DictionaryAppEntry("ku gou yin yue", aliases: ["kugou", "kgmusic"]),
+        "酷我音乐": DictionaryAppEntry("ku wo yin yue", aliases: ["kuwo", "kwmusic"]),
+        "汽水音乐": DictionaryAppEntry("qi shui yin yue", aliases: ["qishui", "sodamusic"]),
+        "腾讯视频": DictionaryAppEntry("teng xun shi pin", aliases: ["qqvideo", "tencentvideo"]),
         "爱奇艺": DictionaryAppEntry("ai qi yi", aliases: ["iqiyi", "qiyi"]),
         "优酷": DictionaryAppEntry("you ku", aliases: ["youku"]),
         "芒果TV": DictionaryAppEntry("mang guo tv", aliases: ["mgtv", "mangguo"]),
         "虎牙直播": DictionaryAppEntry("hu ya zhi bo", aliases: ["huya"]),
         "斗鱼": DictionaryAppEntry("dou yu", aliases: ["douyu"]),
-        "喜马拉雅": DictionaryAppEntry("xi ma la ya", aliases: ["ximalaya"]),
+        "喜马拉雅": DictionaryAppEntry("xi ma la ya", aliases: ["ximalaya", "xmly"]),
         "小宇宙": DictionaryAppEntry("xiao yu zhou", aliases: ["xiaoyuzhou"]),
         "知乎": DictionaryAppEntry("zhi hu", aliases: ["zhihu"]),
 
         // Work, Collaboration & AI
-        "腾讯会议": DictionaryAppEntry("teng xun hui yi", aliases: ["tengxun", "meeting", "tencentmeeting", "voov"]),
+        "腾讯会议": DictionaryAppEntry("teng xun hui yi", aliases: ["tengxun", "meeting", "tencentmeeting", "txmeeting", "voov"]),
         "飞书": DictionaryAppEntry("fei shu", aliases: ["lark", "fei"]),
         "钉钉": DictionaryAppEntry("ding ding", aliases: ["dingtalk"]),
-        "腾讯文档": DictionaryAppEntry("teng xun wen dang", aliases: ["qqdocs"]),
-        "金山文档": DictionaryAppEntry("jin shan wen dang", aliases: ["kdocs"]),
+        "腾讯文档": DictionaryAppEntry("teng xun wen dang", aliases: ["qqdocs", "tencentdocs"]),
+        "金山文档": DictionaryAppEntry("jin shan wen dang", aliases: ["kdocs", "wpsdocs"]),
         "语雀": DictionaryAppEntry("yu que", aliases: ["yuque"]),
         "幕布": DictionaryAppEntry("mu bu", aliases: ["mubu"]),
         "印象笔记": DictionaryAppEntry("yin xiang bi ji", aliases: ["evernote", "yinxiang"]),
         "有道云笔记": DictionaryAppEntry("you dao yun bi ji", aliases: ["youdaonote"]),
         "网易有道词典": DictionaryAppEntry("wang yi you dao ci dian", aliases: ["youdao", "youdaodict", "cidian"]),
-        "有道词典": DictionaryAppEntry("you dao ci dian", aliases: ["youdao"]),
+        "有道词典": DictionaryAppEntry("you dao ci dian", aliases: ["youdao", "youdaodict"]),
         "欧路词典": DictionaryAppEntry("ou lu ci dian", aliases: ["eudic", "oulu"]),
         "滴答清单": DictionaryAppEntry("di da qing dan", aliases: ["ticktick", "dida"]),
         "豆包": DictionaryAppEntry("dou bao", aliases: ["doubao"]),
         "腾讯元宝": DictionaryAppEntry("teng xun yuan bao", aliases: ["yuanbao"]),
         "剪映专业版": DictionaryAppEntry("jian ying zhuan ye ban", aliases: ["jianying", "jy", "capcutcn"]),
         "剪映": DictionaryAppEntry("jian ying", aliases: ["capcutcn"]),
-        "搜狗输入法": DictionaryAppEntry("sou gou shu ru fa", aliases: ["sogou"]),
+        "搜狗输入法": DictionaryAppEntry("sou gou shu ru fa", aliases: ["sogou", "sougou"]),
         "网易邮箱大师": DictionaryAppEntry("wang yi you xiang da shi", aliases: ["mailmaster", "wangyiyouxiang"]),
 
         // Cloud, Utilities & Remote
-        "百度网盘": DictionaryAppEntry("bai du wang pan", aliases: ["baiduyun", "wangpan"]),
+        "百度网盘": DictionaryAppEntry("bai du wang pan", aliases: ["baiduyun", "wangpan", "pan"]),
         "阿里云盘": DictionaryAppEntry("a li yun pan", aliases: ["aliyundrive", "adrive", "alipan"]),
         "夸克": DictionaryAppEntry("kua ke", aliases: ["quark"]),
         "夸克网盘": DictionaryAppEntry("kua ke wang pan", aliases: ["quarkpan"]),
         "迅雷": DictionaryAppEntry("xun lei", aliases: ["thunder"]),
         "腾讯柠檬清理": DictionaryAppEntry("teng xun ning meng qing li", aliases: ["lemon", "ningmeng"]),
         "向日葵远程控制": DictionaryAppEntry("xiang ri kui yuan cheng kong zhi", aliases: ["sunlogin", "xiangrikui", "xrk"]),
-        "福昕PDF编辑器": DictionaryAppEntry("fu xin pdf bian ji qi", aliases: ["foxit", "fuxin"]),
+        "福昕PDF编辑器": DictionaryAppEntry("fu xin pdf bian ji qi", aliases: ["foxit", "fuxin", "fuxinpdf"]),
 
         // Maps, Finance & Shopping
         "支付宝": DictionaryAppEntry("zhi fu bao", aliases: ["zhifu", "alipay"]),
@@ -93,7 +93,7 @@ public enum BuiltinDictionary {
         "闲鱼": DictionaryAppEntry("xian yu", aliases: ["goofish"]),
         "得到": DictionaryAppEntry("de dao", aliases: ["dedao"]),
 
-        // macOS Built-in System Apps (polyphones & ergonomic Chinese aliases on English macOS)
+        // macOS Built-in System Apps
         "音乐": DictionaryAppEntry("yin yue", aliases: []),
         "地图": DictionaryAppEntry("di tu", aliases: []),
         "活动监视器": DictionaryAppEntry("huo dong jian shi qi", aliases: ["renwuguanliqi", "rwglq"]),
@@ -114,8 +114,8 @@ public enum BuiltinDictionary {
         "com.bytedance.douyin.desktop": ["dou", "tiktokcn"],
         "com.tencent.xinWeChat": ["wechat", "wx"],
         "com.tencent.WeWorkMac": ["wecom", "qiwei"],
-        "com.netease.163music": ["netease", "wangyi", "cloudmusic"],
-        "com.tencent.meeting": ["meeting", "tengxun"],
+        "com.netease.163music": ["wyy", "wyymusic", "netease", "wangyi", "cloudmusic"],
+        "com.tencent.meeting": ["meeting", "tengxun", "txmeeting"],
         "com.electron.lark": ["lark", "feishu"],
         "com.bytedance.feishu": ["lark", "feishu"],
         "com.alibaba.DingTalkMac": ["dingtalk"],
@@ -125,7 +125,7 @@ public enum BuiltinDictionary {
     ]
 
     /// Ordered phrase-level polyphone replacements applied prior to CFStringTransform.
-    /// Longer phrases appear first so they take precedence over shorter substrings.
+    /// Longer phrases MUST appear before shorter substring phrases (enforced by DictionaryValidator).
     public static let phrasePolyphones: [(phrase: String, syllables: String)] = [
         ("网易云音乐", "wang yi yun yin yue"),
         ("高德地图", "gao de di tu"),
@@ -145,7 +145,8 @@ public enum BuiltinDictionary {
         ("光大银行", "guang da yin hang"),
         ("平安银行", "ping an yin hang"),
 
-        // 乐 (yue vs le)
+        // 乐 (yue vs le) — 3-char before 2-char
+        ("交响乐", "jiao xiang yue"),
         ("音乐", "yin yue"),
         ("乐曲", "yue qu"),
         ("乐器", "yue qi"),
@@ -154,14 +155,14 @@ public enum BuiltinDictionary {
         ("乐谱", "yue pu"),
         ("声乐", "sheng yue"),
         ("配乐", "pei yue"),
-        ("交响乐", "jiao xiang yue"),
         ("快乐", "kuai le"),
         ("乐园", "le yuan"),
         ("娱乐", "yu le"),
         ("可乐", "ke le"),
         ("玩乐", "wan le"),
 
-        // 行 (hang vs xing)
+        // 行 (hang vs xing) — 3-char before 2-char
+        ("命令行", "ming ling hang"),
         ("银行", "yin hang"),
         ("行业", "hang ye"),
         ("行情", "hang qing"),
@@ -179,9 +180,9 @@ public enum BuiltinDictionary {
         ("旅行", "lv xing"),
         ("出行", "chu xing"),
         ("执行", "zhi xing"),
-        ("命令行", "ming ling hang"),
 
-        // 地 (di vs de)
+        // 地 (di vs de) — 3-char before 2-char
+        ("目的地", "mu di di"),
         ("地图", "di tu"),
         ("地球", "di qiu"),
         ("地方", "di fang"),
@@ -194,15 +195,14 @@ public enum BuiltinDictionary {
         ("本地", "ben di"),
         ("天地", "tian di"),
         ("基地", "ji di"),
-        ("目的地", "mu di di"),
 
-        // 重 (chong vs zhong)
+        // 重 (chong vs zhong) — 3-char before 2-char
+        ("重命名", "chong ming ming"),
         ("重庆", "chong qing"),
         ("重新", "chong xin"),
         ("重复", "chong fu"),
         ("重置", "chong zhi"),
         ("重装", "chong zhuang"),
-        ("重命名", "chong ming ming"),
         ("重启", "chong qi"),
         ("重要", "zhong yao"),
         ("重量", "zhong liang"),

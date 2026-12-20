@@ -4,6 +4,17 @@ import CoreServices
 public struct AppScanner: Sendable {
     public static let proxyBundleIDPrefix = "io.github.spotpinyin.proxy."
 
+    private static let skippedDirectoryExtensions: Set<String> = [
+        "framework", "bundle", "plugin", "qlgenerator", "appex",
+        "xpc", "kext", "saver", "prefpane", "mdimporter", "dsym",
+        "playground", "xcodeproj", "xcworkspace", "photoslibrary"
+    ]
+
+    private static let skippedDirectoryNamesLower: Set<String> = [
+        "contents", "frameworks", "helpers", "plugins", "resources",
+        "library", "documentation", "node_modules", "__macosx", "trash"
+    ]
+
     public init() {}
 
     public static func defaultApplicationDirectories(includeSystemApps: Bool, extraDirectories: [String] = []) -> [URL] {
@@ -31,6 +42,7 @@ public struct AppScanner: Sendable {
 
     public func scanInstalledApps(
         includeSystemApps: Bool = true,
+        maxDepth: Int = 2,
         excludedOutputDirectory: URL? = nil,
         extraDirectories: [String] = []
     ) -> [DiscoveredApp] {
@@ -38,56 +50,96 @@ public struct AppScanner: Sendable {
             includeSystemApps: includeSystemApps,
             extraDirectories: extraDirectories
         )
-        return scan(directories: dirs, excludedOutputDirectory: excludedOutputDirectory)
+        return scan(directories: dirs, maxDepth: maxDepth, excludedOutputDirectory: excludedOutputDirectory)
     }
 
     public func scan(
         directories: [URL],
+        maxDepth: Int = 2,
         excludedOutputDirectory: URL? = nil
     ) -> [DiscoveredApp] {
         let fm = FileManager.default
-        let excludedPath = excludedOutputDirectory?.standardizedFileURL.resolvingSymlinksInPath().path
+        let clampedMaxDepth = max(0, min(5, maxDepth))
+        let excludedPath = excludedOutputDirectory.map { ConfigStore.canonicalDirectoryPath($0) }
 
         var discovered: [DiscoveredApp] = []
-        var seenCanonicalPaths = Set<String>()
+        var seenCanonicalAppPaths = Set<String>()
+        var visitedDirectories = Set<String>()
         var seenBundleIDs = Set<String>()
 
-        for dir in directories {
+        func scanDirectory(_ dir: URL, depth: Int) {
+            let canonicalDir = ConfigStore.canonicalDirectoryPath(dir)
+            if let excludedPath = excludedPath,
+               canonicalDir == excludedPath || canonicalDir.hasPrefix(excludedPath + "/") {
+                return
+            }
+            guard visitedDirectories.insert(canonicalDir).inserted else {
+                return
+            }
+
             guard let entries = try? fm.contentsOfDirectory(
                 at: dir,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             ) else {
-                continue
+                return
             }
 
             for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let resolved = entry.resolvingSymlinksInPath().standardizedFileURL
-                if let excludedPath = excludedPath,
-                   resolved.path == excludedPath || resolved.path.hasPrefix(excludedPath + "/") {
+                let name = entry.lastPathComponent
+                guard !name.hasPrefix(".") else { continue }
+
+                let ext = entry.pathExtension.lowercased()
+                if ext == "app" {
+                    let resolved = entry.resolvingSymlinksInPath().standardizedFileURL
+                    if let excludedPath = excludedPath,
+                       resolved.path == excludedPath || resolved.path.hasPrefix(excludedPath + "/") {
+                        continue
+                    }
+
+                    let dedupPathKey = fm.fileExists(atPath: resolved.appendingPathComponent("Contents/Info.plist").path)
+                        ? resolved.path
+                        : entry.standardizedFileURL.path
+                    guard seenCanonicalAppPaths.insert(dedupPathKey).inserted else {
+                        continue
+                    }
+
+                    guard let app = inspectAppBundle(at: entry, resolvedURL: resolved) else {
+                        continue
+                    }
+                    if app.bundleIdentifier.hasPrefix(Self.proxyBundleIDPrefix) {
+                        continue
+                    }
+                    if seenBundleIDs.insert(app.bundleIdentifier).inserted {
+                        discovered.append(app)
+                    }
+                    // Never descend inside an .app bundle!
                     continue
                 }
 
-                guard entry.pathExtension.lowercased() == "app" else {
+                // Bounded recursion into plain organizer directories (e.g. /Applications/JetBrains/IntelliJ IDEA.app)
+                guard depth < clampedMaxDepth else { continue }
+                if !ext.isEmpty && Self.skippedDirectoryExtensions.contains(ext) {
+                    continue
+                }
+                if Self.skippedDirectoryNamesLower.contains(name.lowercased()) {
                     continue
                 }
 
-                guard seenCanonicalPaths.insert(resolved.path).inserted else {
+                // Do not recurse through directory symlinks (avoids symlink loops & unintended traversal)
+                if ProxyGenerator.isSymbolicLink(at: entry) {
                     continue
                 }
 
-                guard let app = inspectAppBundle(at: entry, resolvedURL: resolved) else {
-                    continue
-                }
-
-                if app.bundleIdentifier.hasPrefix(Self.proxyBundleIDPrefix) {
-                    continue
-                }
-
-                if seenBundleIDs.insert(app.bundleIdentifier).inserted {
-                    discovered.append(app)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: entry.path, isDirectory: &isDir), isDir.boolValue {
+                    scanDirectory(entry, depth: depth + 1)
                 }
             }
+        }
+
+        for rootDir in directories {
+            scanDirectory(rootDir, depth: 0)
         }
 
         return discovered
@@ -114,6 +166,13 @@ public struct AppScanner: Sendable {
             return nil
         }
 
+        // Reject non-APPL bundle package types if explicitly declared as something else (e.g. BNDL, FMWK, XPC!)
+        if let pkgType = (plist["CFBundlePackageType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pkgType.isEmpty,
+           pkgType != "APPL" {
+            return nil
+        }
+
         let fsName = url.deletingPathExtension().lastPathComponent
         let plistName = (plist["CFBundleName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let plistDisplayName = (plist["CFBundleDisplayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -137,7 +196,7 @@ public struct AppScanner: Sendable {
             }
         }
 
-        let isSystem = resolved.path.hasPrefix("/System/") || bundleID.hasPrefix("com.apple.Safari")
+        let isSystem = resolved.path.hasPrefix("/System/") || bundleID == "com.apple.Safari"
 
         return DiscoveredApp(
             bundleURL: url,

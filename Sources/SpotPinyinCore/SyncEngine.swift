@@ -6,7 +6,11 @@ public struct SyncSummary: Equatable, Sendable {
     public let updated: [AppAliasPlan]
     public let unchanged: [AppAliasPlan]
     public let removedPaths: [String]
+    public let failed: [OperationFailure]
+    public let duplicateDisplayNames: [String]
     public let dryRun: Bool
+
+    public var hasFailures: Bool { !failed.isEmpty }
 
     public init(
         totalPlanned: Int,
@@ -14,6 +18,8 @@ public struct SyncSummary: Equatable, Sendable {
         updated: [AppAliasPlan],
         unchanged: [AppAliasPlan],
         removedPaths: [String],
+        failed: [OperationFailure] = [],
+        duplicateDisplayNames: [String] = [],
         dryRun: Bool
     ) {
         self.totalPlanned = totalPlanned
@@ -21,49 +27,106 @@ public struct SyncSummary: Equatable, Sendable {
         self.updated = updated
         self.unchanged = unchanged
         self.removedPaths = removedPaths
+        self.failed = failed
+        self.duplicateDisplayNames = duplicateDisplayNames
+        self.dryRun = dryRun
+    }
+}
+
+public struct CleanSummary: Equatable, Sendable {
+    public let removedPaths: [String]
+    public let failed: [OperationFailure]
+    public let dryRun: Bool
+
+    public var hasFailures: Bool { !failed.isEmpty }
+
+    public init(removedPaths: [String], failed: [OperationFailure] = [], dryRun: Bool) {
+        self.removedPaths = removedPaths
+        self.failed = failed
+        self.dryRun = dryRun
+    }
+}
+
+public struct UninstallSummary: Equatable, Sendable {
+    public let removedPaths: [String]
+    public let removedOutputDirectory: Bool
+    public let purgedConfigDirectory: String?
+    public let failed: [OperationFailure]
+    public let dryRun: Bool
+
+    public var hasFailures: Bool { !failed.isEmpty }
+
+    public init(
+        removedPaths: [String],
+        removedOutputDirectory: Bool = false,
+        purgedConfigDirectory: String? = nil,
+        failed: [OperationFailure] = [],
+        dryRun: Bool
+    ) {
+        self.removedPaths = removedPaths
+        self.removedOutputDirectory = removedOutputDirectory
+        self.purgedConfigDirectory = purgedConfigDirectory
+        self.failed = failed
         self.dryRun = dryRun
     }
 }
 
 public struct SyncEngine: Sendable {
-    public static let generatorSchemaVersion = "v2-ime-u2006"
+    public static let generatorSchemaVersion = "v3-safe-ime"
 
     public let scanner: AppScanner
     public let pinyinEngine: PinyinEngine
     public let proxyGenerator: ProxyGenerator
     public let configStore: ConfigStore
+    public let lockTimeoutSeconds: TimeInterval
 
     public init(
         scanner: AppScanner = AppScanner(),
         pinyinEngine: PinyinEngine = PinyinEngine(),
         proxyGenerator: ProxyGenerator = ProxyGenerator(),
-        configStore: ConfigStore = ConfigStore()
+        configStore: ConfigStore = ConfigStore(),
+        lockTimeoutSeconds: TimeInterval = 2.0
     ) {
         self.scanner = scanner
         self.pinyinEngine = pinyinEngine
         self.proxyGenerator = proxyGenerator
         self.configStore = configStore
+        self.lockTimeoutSeconds = lockTimeoutSeconds
     }
 
     public static func lookupOverride(for app: DiscoveredApp, in config: UserConfig) -> UserAppOverride? {
         if let exact = config.appOverrides[app.bundleIdentifier] {
             return exact
         }
-        let candidates = [
-            app.bundleIdentifier,
-            app.spotlightDisplayName,
-            app.filesystemName,
-            app.effectiveChineseName,
-            app.infoPlistDisplayName,
-            app.infoPlistName
-        ].compactMap { $0?.lowercased() }
-
+        let candidates = appMatchingTokens(for: app)
         for (key, value) in config.appOverrides {
             if candidates.contains(key.lowercased()) {
                 return value
             }
         }
         return nil
+    }
+
+    public static func appMatchesIdentifierOrName(_ app: DiscoveredApp, query: String) -> Bool {
+        let normalized = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: ".app", with: "")
+        guard !normalized.isEmpty else { return false }
+        return appMatchingTokens(for: app).contains(normalized)
+    }
+
+    private static func appMatchingTokens(for app: DiscoveredApp) -> Set<String> {
+        let raw: [String?] = [
+            app.bundleIdentifier,
+            app.spotlightDisplayName,
+            app.filesystemName,
+            app.effectiveChineseName,
+            app.effectiveChineseName.map(StringHelpers.toSimplifiedChinese),
+            app.infoPlistDisplayName,
+            app.infoPlistName
+        ]
+        return Set(raw.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
     }
 
     public func buildPlans(
@@ -73,9 +136,21 @@ public struct SyncEngine: Sendable {
         includeEnglishIMEOverride: Bool? = nil
     ) -> [AppAliasPlan] {
         let style = namingStyleOverride ?? config.namingStyle
-        let includeEnglishIME = includeEnglishIMEOverride ?? config.includeEnglishIMEApps
+        let globalEnglishIME = includeEnglishIMEOverride ?? config.includeEnglishIMEApps
         var plans: [AppAliasPlan] = []
         var usedBundleNamesLower = Set<String>()
+
+        // Resolve preferred alias owners ("ts" -> target app bundleIdentifier)
+        var resolvedPreferredBundleIDByAlias: [String: String] = [:]
+        for (rawAlias, ownerQuery) in config.preferredAliasOwners {
+            let aliasLower = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !aliasLower.isEmpty else { continue }
+            if let matchedApp = apps.first(where: { Self.appMatchesIdentifierOrName($0, query: ownerQuery) }) {
+                resolvedPreferredBundleIDByAlias[aliasLower] = matchedApp.bundleIdentifier
+            } else {
+                resolvedPreferredBundleIDByAlias[aliasLower] = ownerQuery
+            }
+        }
 
         for app in apps {
             let override = Self.lookupOverride(for: app, in: config)
@@ -89,9 +164,14 @@ public struct SyncEngine: Sendable {
                 ?? app.effectiveChineseName
                 ?? chineseFromUserAlias
 
-            let isPureEnglishIMEBridge = (chineseName == nil && userAliases.isEmpty && includeEnglishIME && ChineseIMESegmenter.needsEnglishIMEBridge(app.spotlightDisplayName))
+            let effectiveEnglishIME = override?.enableEnglishIME ?? globalEnglishIME
+            let isPureEnglishIMEBridge = (
+                chineseName == nil
+                && userAliases.isEmpty
+                && effectiveEnglishIME
+                && ChineseIMESegmenter.needsEnglishIMEBridge(app.spotlightDisplayName)
+            )
 
-            // Build a proxy if the app has a Chinese name/localization, explicit user aliases, or qualifies for English IME bridge
             guard chineseName != nil || !userAliases.isEmpty || isPureEnglishIMEBridge else {
                 continue
             }
@@ -103,7 +183,6 @@ public struct SyncEngine: Sendable {
                 pinyinOverride: override?.pinyinOverride
             )
 
-            // Determine desired proxy bundle filename (which Spotlight uses as kMDItemDisplayName)
             let originalIndexedDisplay = app.spotlightDisplayName
             let originalIsChinese = StringHelpers.containsChinese(originalIndexedDisplay)
 
@@ -139,7 +218,6 @@ public struct SyncEngine: Sendable {
             }
             usedBundleNamesLower.insert(proxyName.lowercased())
 
-            // Assemble search keywords for CFBundleAlternateNames
             var rawKeywords: [String] = []
             if isPureEnglishIMEBridge {
                 rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: originalIndexedDisplay))
@@ -160,27 +238,23 @@ public struct SyncEngine: Sendable {
                 if let zhInit = conversion.pureChineseInitials {
                     rawKeywords.append(zhInit)
                 }
+                rawKeywords.append(contentsOf: conversion.hybridAliases)
                 rawKeywords.append(contentsOf: conversion.dictionaryAliases)
                 rawKeywords.append(contentsOf: userAliases)
 
-                // Chinese IME candidate-box pre-edit variants (both U+0020 and U+2006 Six-Per-Em Space):
-                // 1) Known syllables (e.g. "bi li bi li" + "bi li bi li")
+                // Chinese IME candidate-box pre-edit variants (U+0020 + U+2006 Six-Per-Em Space)
                 rawKeywords.append(contentsOf: ChineseIMESegmenter.formatKnownSyllables(conversion.syllables))
-                // 2) Greedy & ambiguous Pinyin IME splits (e.g. "xi an yu", "fan gan")
                 if !conversion.fullPinyin.isEmpty {
                     rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: conversion.fullPinyin))
                 }
-                // 3) Initials typed while Chinese IME is active (e.g. "b l b l", "w x", "h d j s q", "sh z s")
                 if conversion.initials.count >= 2 {
                     rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: conversion.initials))
                 }
                 if let zhInit = conversion.pureChineseInitials, zhInit.count >= 2 {
                     rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: zhInit))
                 }
-                // 4) English/ASCII aliases & original English app name typed while Chinese IME is active
-                // (e.g. "alipay" -> "a li pa y", "WeChat" -> "w e cha t" / "we cha t", "Safari" -> "sa fa ri")
-                // Note: since IME-split strings contain spaces, they never collide with unspaced English searches!
-                var asciiCandidates = conversion.dictionaryAliases + userAliases
+
+                var asciiCandidates = conversion.dictionaryAliases + conversion.hybridAliases + userAliases
                 if !originalIsChinese {
                     asciiCandidates.append(originalIndexedDisplay)
                 }
@@ -188,16 +262,17 @@ public struct SyncEngine: Sendable {
                     rawKeywords.append(contentsOf: ChineseIMESegmenter.generateIMEVariants(for: candidate))
                 }
 
-                // If proxy bundle name is Pinyin (e.g. --naming pinyin on English macOS for WeChat -> Weixin.app),
-                // include the Chinese name ("微信") in CFBundleAlternateNames ONLY when the original app isn't already indexed under that Chinese name.
-                if let zh = chineseName,
-                   zh.lowercased() != originalIndexedDisplay.lowercased(),
-                   zh.lowercased() != proxyName.lowercased() {
-                    rawKeywords.append(zh)
+                if let zh = chineseName {
+                    let simplified = StringHelpers.toSimplifiedChinese(zh)
+                    for candidateZh in [zh, simplified] {
+                        if candidateZh.lowercased() != originalIndexedDisplay.lowercased(),
+                           candidateZh.lowercased() != proxyName.lowercased() {
+                            rawKeywords.append(candidateZh)
+                        }
+                    }
                 }
             }
 
-            // Never duplicate keywords that already match the original app's Spotlight display name or existing alternate names
             let excludedOriginals = Set(
                 ([originalIndexedDisplay, app.filesystemName] + app.existingAlternateNames)
                     .map { $0.lowercased() }
@@ -209,11 +284,18 @@ public struct SyncEngine: Sendable {
                 let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
                 let lower = trimmed.lowercased()
                 guard !trimmed.isEmpty,
-                      !excludedOriginals.contains(lower),
-                      seenLower.insert(lower).inserted else {
+                      !excludedOriginals.contains(lower) else {
                     continue
                 }
-                filteredKeywords.append(trimmed)
+                // Respect `spotpinyin prefer <alias> <owner>` reservation:
+                // Never strip an app's own full Pinyin unless user explicitly preferred another app for that exact alias.
+                if let preferredOwnerBID = resolvedPreferredBundleIDByAlias[lower],
+                   preferredOwnerBID.caseInsensitiveCompare(app.bundleIdentifier) != .orderedSame {
+                    continue
+                }
+                if seenLower.insert(lower).inserted {
+                    filteredKeywords.append(trimmed)
+                }
             }
 
             let sanitizedBID = app.bundleIdentifier.map { ch -> Character in
@@ -232,7 +314,7 @@ public struct SyncEngine: Sendable {
                 proxyName,
                 filteredKeywords.joined(separator: "|")
             ].joined(separator: "::")
-            let fingerprint = Self.fnv1aHex(fingerprintInput)
+            let fingerprint = StringHelpers.fnv1aHex(fingerprintInput)
 
             plans.append(
                 AppAliasPlan(
@@ -244,6 +326,7 @@ public struct SyncEngine: Sendable {
                     initials: conversion.initials,
                     alternateNames: filteredKeywords,
                     userAliases: userAliases,
+                    isEnglishIMEBridgeOnly: isPureEnglishIMEBridge,
                     fingerprint: fingerprint
                 )
             )
@@ -262,10 +345,12 @@ public struct SyncEngine: Sendable {
         force: Bool = false
     ) throws -> SyncSummary {
         let outputDir = configStore.resolveOutputDirectory(config: config, cliOverride: outputDirectoryOverride)
-        let includeSystem = includeSystemOverride ?? config.includeSystemApps
+        try ConfigStore.validateSafeOutputDirectory(outputDir)
 
+        let includeSystem = includeSystemOverride ?? config.includeSystemApps
         let apps = scanner.scanInstalledApps(
             includeSystemApps: includeSystem,
+            maxDepth: config.maxScanDepth,
             excludedOutputDirectory: outputDir,
             extraDirectories: config.additionalScanDirectories
         )
@@ -284,79 +369,133 @@ public struct SyncEngine: Sendable {
         dryRun: Bool = false,
         force: Bool = false
     ) throws -> SyncSummary {
+        try ConfigStore.validateSafeOutputDirectory(outputDirectory)
+        let lockURL = configStore.lockFileURL(for: outputDirectory)
+
+        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds) {
+            try applyPlansLocked(plans, outputDirectory: outputDirectory, dryRun: dryRun, force: force)
+        }
+    }
+
+    private func applyPlansLocked(
+        _ plans: [AppAliasPlan],
+        outputDirectory: URL,
+        dryRun: Bool,
+        force: Bool
+    ) throws -> SyncSummary {
         let fm = FileManager.default
-        var manifest = configStore.loadManifest(outputDirectory: outputDirectory)
+        let canonicalOutDir = ConfigStore.canonicalDirectoryPath(outputDirectory)
 
-        let plannedByBundleID = Dictionary(uniqueKeysWithValues: plans.map { ($0.app.bundleIdentifier, $0) })
-        let plannedBundlePaths = Set(plans.map {
-            outputDirectory.appendingPathComponent("\($0.proxyBundleName).app").standardizedFileURL.path
-        })
+        // 1. Pre-flight: load isolated manifest (throws on corruption before any disk mutation!)
+        var manifest = try configStore.loadManifest(outputDirectory: outputDirectory)
 
-        var removedPaths: [String] = []
+        // Detect plans sharing exact display name with original app (e.g. English IME bridges or --naming chinese)
+        let duplicateDisplayNames = plans
+            .filter { $0.proxyBundleName.caseInsensitiveCompare($0.app.spotlightDisplayName) == .orderedSame }
+            .map { $0.proxyBundleName }
 
-        // 1. Identify orphaned proxies from manifest or leftover SpotPinyin bundles in outputDirectory
-        for (targetBID, record) in manifest.proxies {
-            let stillPlanned = plannedByBundleID[targetBID] != nil
-            let pathChanged = plannedByBundleID[targetBID].map {
-                outputDirectory.appendingPathComponent("\($0.proxyBundleName).app").standardizedFileURL.path != URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL.path
-            } ?? false
-
-            if !stillPlanned || pathChanged {
-                let oldURL = URL(fileURLWithPath: record.proxyBundlePath)
-                if fm.fileExists(atPath: oldURL.path) && ProxyGenerator.isSpotPinyinManagedBundle(at: oldURL) {
-                    if !dryRun {
-                        try? fm.removeItem(at: oldURL)
-                    }
-                    removedPaths.append(oldURL.path)
-                }
-                if !stillPlanned {
-                    manifest.proxies.removeValue(forKey: targetBID)
-                }
-            }
-        }
-
-        if let existingItems = try? fm.contentsOfDirectory(at: outputDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for item in existingItems where item.pathExtension.lowercased() == "app" {
-                let stdPath = item.standardizedFileURL.path
-                if !plannedBundlePaths.contains(stdPath),
-                   !removedPaths.contains(stdPath),
-                   ProxyGenerator.isSpotPinyinManagedBundle(at: item) {
-                    if !dryRun {
-                        try? fm.removeItem(at: item)
-                    }
-                    removedPaths.append(stdPath)
-                }
-            }
-        }
-
-        // 2. Create or incrementally update planned proxies
+        // 2. Determine which plans actually require build/update vs unchanged vs conflict
         var created: [AppAliasPlan] = []
         var updated: [AppAliasPlan] = []
         var unchanged: [AppAliasPlan] = []
+        var failed: [OperationFailure] = []
+        var pendingBuilds: [(plan: AppAliasPlan, bundleURL: URL, isNew: Bool, allowRebind: Bool)] = []
 
-        let launcherURL: URL? = dryRun ? nil : try proxyGenerator.locateLauncherExecutable()
+        let plannedByBundleID = Dictionary(uniqueKeysWithValues: plans.map { ($0.app.bundleIdentifier, $0) })
 
         for plan in plans {
-            let bundleURL = outputDirectory.appendingPathComponent("\(plan.proxyBundleName).app", isDirectory: true)
+            let bundleURL = outputDirectory.appendingPathComponent("\(plan.proxyBundleName).app", isDirectory: true).standardizedFileURL
             let existingRecord = manifest.proxies[plan.app.bundleIdentifier]
-            let existsOnDisk = fm.fileExists(atPath: bundleURL.path)
+            let existsOnDisk = ProxyGenerator.itemExistsOrIsSymlink(at: bundleURL)
+
+            // Safety Check: Never overwrite symlinks or unmanaged user applications (even with --force!)
+            if existsOnDisk {
+                if ProxyGenerator.isSymbolicLink(at: bundleURL) {
+                    failed.append(OperationFailure(
+                        path: bundleURL.path,
+                        operation: "sync",
+                        reason: "Refusing to overwrite symbolic link."
+                    ))
+                    continue
+                }
+                let inspection = ProxyGenerator.inspectBundle(at: bundleURL)
+                if !inspection.isManaged {
+                    failed.append(OperationFailure(
+                        path: bundleURL.path,
+                        operation: "sync",
+                        reason: "Refusing to overwrite non-SpotPinyin application."
+                    ))
+                    continue
+                }
+                // Check if existing managed proxy belonged to another target that is NO LONGER planned
+                if let existingTarget = inspection.targetBundleIdentifier,
+                   existingTarget != plan.app.bundleIdentifier {
+                    if let otherPlan = plannedByBundleID[existingTarget],
+                       otherPlan.proxyBundleName.caseInsensitiveCompare(plan.proxyBundleName) == .orderedSame {
+                        failed.append(OperationFailure(
+                            path: bundleURL.path,
+                            operation: "sync",
+                            reason: "Proxy name collision between \(existingTarget) and \(plan.app.bundleIdentifier)."
+                        ))
+                        continue
+                    }
+                }
+            }
 
             if !force,
                existsOnDisk,
                let record = existingRecord,
                record.fingerprint == plan.fingerprint,
-               URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL.path == bundleURL.standardizedFileURL.path {
+               URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL.path == bundleURL.path {
                 unchanged.append(plan)
                 continue
             }
 
             let isNew = !existsOnDisk && existingRecord == nil
-            if !dryRun {
+            let allowRebind = existsOnDisk && (ProxyGenerator.inspectBundle(at: bundleURL).targetBundleIdentifier != plan.app.bundleIdentifier)
+            pendingBuilds.append((plan, bundleURL, isNew, allowRebind))
+        }
+
+        // 3. Pre-flight Launcher check BEFORE modifying or deleting ANY existing proxy!
+        let launcherURL: URL?
+        if !dryRun && !pendingBuilds.isEmpty {
+            launcherURL = try proxyGenerator.locateLauncherExecutable()
+        } else {
+            launcherURL = nil
+        }
+
+        // 4. Generate & atomically replace new/updated proxies FIRST
+        var renamedOldPathsToClean: [(targetBID: String, oldURL: URL)] = []
+
+        for item in pendingBuilds {
+            let plan = item.plan
+            let bundleURL = item.bundleURL
+
+            if dryRun {
+                if item.isNew {
+                    created.append(plan)
+                } else {
+                    updated.append(plan)
+                }
+                continue
+            }
+
+            let previousRecord = manifest.proxies[plan.app.bundleIdentifier]
+            do {
                 _ = try proxyGenerator.generateProxyBundle(
                     plan: plan,
                     in: outputDirectory,
-                    launcherURL: launcherURL
+                    launcherURL: launcherURL,
+                    allowManagedTargetRebind: item.allowRebind
                 )
+
+                if let prev = previousRecord {
+                    let oldURL = URL(fileURLWithPath: prev.proxyBundlePath).standardizedFileURL
+                    if oldURL.path != bundleURL.path {
+                        renamedOldPathsToClean.append((plan.app.bundleIdentifier, oldURL))
+                    }
+                }
+
                 manifest.proxies[plan.app.bundleIdentifier] = ManagedProxyRecord(
                     targetBundleIdentifier: plan.app.bundleIdentifier,
                     targetPath: plan.app.bundleURL.path,
@@ -370,19 +509,115 @@ public struct SyncEngine: Sendable {
                     fingerprint: plan.fingerprint,
                     updatedAt: Date()
                 )
-            }
 
-            if isNew {
-                created.append(plan)
-            } else {
-                updated.append(plan)
+                if item.isNew {
+                    created.append(plan)
+                } else {
+                    updated.append(plan)
+                }
+            } catch {
+                // Existing proxy (if any) was preserved untouched due to staging + atomic replace!
+                failed.append(OperationFailure(
+                    path: bundleURL.path,
+                    operation: "generate",
+                    reason: error.localizedDescription
+                ))
             }
         }
 
-        if !dryRun {
-            manifest.outputDirectory = outputDirectory.path
+        // 5. Persist manifest checkpoint after successful builds, BEFORE cleaning obsolete proxies
+        if !dryRun && (!created.isEmpty || !updated.isEmpty) {
+            manifest.outputDirectory = outputDirectory.standardizedFileURL.path
             manifest.updatedAt = Date()
-            try configStore.saveManifest(manifest)
+            try configStore.saveManifest(manifest, for: outputDirectory)
+        }
+
+        // 6. Clean expired/obsolete SpotPinyin-managed proxies LAST
+        let activePlannedBundlePathsLower = Set(plans.map {
+            outputDirectory.appendingPathComponent("\($0.proxyBundleName).app", isDirectory: true).standardizedFileURL.path.lowercased()
+        })
+
+        var removedPaths: [String] = []
+        var candidateRemovals: [(manifestKey: String?, url: URL)] = []
+
+        // 6a. Proxies in manifest whose target is no longer planned
+        for (targetBID, record) in manifest.proxies {
+            if plannedByBundleID[targetBID] == nil {
+                candidateRemovals.append((targetBID, URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL))
+            } else if dryRun, let newPlan = plannedByBundleID[targetBID] {
+                let newURL = outputDirectory.appendingPathComponent("\(newPlan.proxyBundleName).app", isDirectory: true).standardizedFileURL
+                let oldURL = URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL
+                if newURL.path.lowercased() != oldURL.path.lowercased() {
+                    candidateRemovals.append((nil, oldURL))
+                }
+            }
+        }
+
+        // 6b. Old paths left behind by renamed proxies that succeeded in Step 4
+        for renamed in renamedOldPathsToClean {
+            if !activePlannedBundlePathsLower.contains(renamed.oldURL.path.lowercased()) {
+                candidateRemovals.append((nil, renamed.oldURL))
+            }
+        }
+
+        // 6c. Untracked SpotPinyin-managed bundles in outputDirectory that aren't in active plans
+        if let existingItems = try? fm.contentsOfDirectory(at: outputDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for item in existingItems where item.pathExtension.lowercased() == "app" {
+                let stdURL = item.standardizedFileURL
+                if !activePlannedBundlePathsLower.contains(stdURL.path.lowercased()),
+                   !candidateRemovals.contains(where: { $0.url.path.lowercased() == stdURL.path.lowercased() }),
+                   ProxyGenerator.isSpotPinyinManagedBundle(at: stdURL) {
+                    candidateRemovals.append((nil, stdURL))
+                }
+            }
+        }
+
+        for candidate in candidateRemovals {
+            let url = candidate.url
+            let parentCanonical = ConfigStore.canonicalDirectoryPath(url.deletingLastPathComponent())
+
+            // Never delete anything outside `outputDirectory`
+            guard parentCanonical == canonicalOutDir else {
+                continue
+            }
+
+            guard ProxyGenerator.itemExistsOrIsSymlink(at: url) else {
+                if !dryRun, let key = candidate.manifestKey {
+                    manifest.proxies.removeValue(forKey: key)
+                }
+                continue
+            }
+
+            // Never delete symlinks or unmanaged user applications
+            guard !ProxyGenerator.isSymbolicLink(at: url),
+                  ProxyGenerator.isSpotPinyinManagedBundle(at: url) else {
+                continue
+            }
+
+            if dryRun {
+                removedPaths.append(url.path)
+            } else {
+                do {
+                    try fm.removeItem(at: url)
+                    removedPaths.append(url.path)
+                    if let key = candidate.manifestKey {
+                        manifest.proxies.removeValue(forKey: key)
+                    }
+                } catch {
+                    failed.append(OperationFailure(
+                        path: url.path,
+                        operation: "remove",
+                        reason: error.localizedDescription
+                    ))
+                }
+            }
+        }
+
+        // 7. Save final manifest state and trigger Spotlight import
+        if !dryRun {
+            manifest.outputDirectory = outputDirectory.standardizedFileURL.path
+            manifest.updatedAt = Date()
+            try configStore.saveManifest(manifest, for: outputDirectory)
             if !created.isEmpty || !updated.isEmpty {
                 ProxyGenerator.triggerSpotlightImport(directory: outputDirectory)
             }
@@ -394,112 +629,206 @@ public struct SyncEngine: Sendable {
             updated: updated,
             unchanged: unchanged,
             removedPaths: removedPaths.sorted(),
+            failed: failed,
+            duplicateDisplayNames: duplicateDisplayNames.sorted(),
             dryRun: dryRun
         )
     }
 
     /// Removes only orphaned proxy bundles whose target applications no longer exist on disk.
-    public func cleanOrphans(config: UserConfig, outputDirectoryOverride: String? = nil, dryRun: Bool = false) throws -> [String] {
-        let fm = FileManager.default
+    public func cleanOrphans(
+        config: UserConfig,
+        outputDirectoryOverride: String? = nil,
+        dryRun: Bool = false
+    ) throws -> CleanSummary {
         let outputDir = configStore.resolveOutputDirectory(config: config, cliOverride: outputDirectoryOverride)
-        var manifest = configStore.loadManifest(outputDirectory: outputDir)
-        var removed: [String] = []
+        try ConfigStore.validateSafeOutputDirectory(outputDir)
+        let lockURL = configStore.lockFileURL(for: outputDir)
 
-        for (targetBID, record) in manifest.proxies {
-            let targetExists = fm.fileExists(atPath: record.targetPath)
-            let proxyURL = URL(fileURLWithPath: record.proxyBundlePath)
-            if !targetExists {
-                if fm.fileExists(atPath: proxyURL.path) && ProxyGenerator.isSpotPinyinManagedBundle(at: proxyURL) {
-                    if !dryRun {
-                        try? fm.removeItem(at: proxyURL)
+        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds) {
+            let fm = FileManager.default
+            let canonicalOutDir = ConfigStore.canonicalDirectoryPath(outputDir)
+            var manifest = try configStore.loadManifest(outputDirectory: outputDir)
+            var removed: [String] = []
+            var failed: [OperationFailure] = []
+
+            for (targetBID, record) in manifest.proxies {
+                let targetExists = fm.fileExists(atPath: record.targetPath)
+                let proxyURL = URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL
+                let parentCanonical = ConfigStore.canonicalDirectoryPath(proxyURL.deletingLastPathComponent())
+
+                if !targetExists {
+                    guard parentCanonical == canonicalOutDir else { continue }
+                    if ProxyGenerator.itemExistsOrIsSymlink(at: proxyURL) {
+                        guard !ProxyGenerator.isSymbolicLink(at: proxyURL),
+                              ProxyGenerator.isSpotPinyinManagedBundle(at: proxyURL) else {
+                            continue
+                        }
+                        if dryRun {
+                            removed.append(proxyURL.path)
+                        } else {
+                            do {
+                                try fm.removeItem(at: proxyURL)
+                                removed.append(proxyURL.path)
+                                manifest.proxies.removeValue(forKey: targetBID)
+                            } catch {
+                                failed.append(OperationFailure(
+                                    path: proxyURL.path,
+                                    operation: "remove",
+                                    reason: error.localizedDescription
+                                ))
+                            }
+                        }
+                    } else if !dryRun {
+                        manifest.proxies.removeValue(forKey: targetBID)
                     }
-                    removed.append(proxyURL.path)
-                }
-                if !dryRun {
+                } else if !ProxyGenerator.itemExistsOrIsSymlink(at: proxyURL) && !dryRun {
                     manifest.proxies.removeValue(forKey: targetBID)
                 }
-            } else if !fm.fileExists(atPath: proxyURL.path) && !dryRun {
-                manifest.proxies.removeValue(forKey: targetBID)
             }
-        }
 
-        // Also scan outputDir for untracked SpotPinyin proxies with missing targets
-        if let items = try? fm.contentsOfDirectory(at: outputDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-            for item in items where item.pathExtension.lowercased() == "app" {
-                guard ProxyGenerator.isSpotPinyinManagedBundle(at: item),
-                      !removed.contains(item.path) else { continue }
-                let infoURL = item.appendingPathComponent("Contents/Info.plist")
-                if let data = try? Data(contentsOf: infoURL),
-                   let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                   let targetPath = plist["SpotPinyinTargetPath"] as? String,
-                   !fm.fileExists(atPath: targetPath) {
-                    if !dryRun {
-                        try? fm.removeItem(at: item)
+            // Also inspect untracked SpotPinyin-managed bundles in outputDir with missing targets
+            if let items = try? fm.contentsOfDirectory(at: outputDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+                for item in items where item.pathExtension.lowercased() == "app" {
+                    let stdURL = item.standardizedFileURL
+                    guard !removed.contains(stdURL.path),
+                          !ProxyGenerator.isSymbolicLink(at: stdURL) else { continue }
+                    let inspection = ProxyGenerator.inspectBundle(at: stdURL)
+                    guard inspection.isManaged,
+                          let targetPath = inspection.targetPath,
+                          !fm.fileExists(atPath: targetPath) else {
+                        continue
                     }
-                    removed.append(item.path)
+                    if dryRun {
+                        removed.append(stdURL.path)
+                    } else {
+                        do {
+                            try fm.removeItem(at: stdURL)
+                            removed.append(stdURL.path)
+                        } catch {
+                            failed.append(OperationFailure(
+                                path: stdURL.path,
+                                operation: "remove",
+                                reason: error.localizedDescription
+                            ))
+                        }
+                    }
                 }
             }
-        }
 
-        if !dryRun {
-            manifest.updatedAt = Date()
-            try configStore.saveManifest(manifest)
-        }
+            if !dryRun {
+                manifest.updatedAt = Date()
+                try configStore.saveManifest(manifest, for: outputDir)
+            }
 
-        return removed.sorted()
+            return CleanSummary(removedPaths: removed.sorted(), failed: failed, dryRun: dryRun)
+        }
     }
 
-    /// Completely removes all SpotPinyin-generated proxy bundles and optionally purges configuration.
+    /// Removes all SpotPinyin-generated proxy bundles in the resolved output directory, with full `--dry-run` support.
     public func uninstall(
         config: UserConfig,
         outputDirectoryOverride: String? = nil,
-        purgeConfig: Bool = false
-    ) throws -> [String] {
-        let fm = FileManager.default
+        purgeConfig: Bool = false,
+        dryRun: Bool = false
+    ) throws -> UninstallSummary {
         let outputDir = configStore.resolveOutputDirectory(config: config, cliOverride: outputDirectoryOverride)
-        let manifest = configStore.loadManifest(outputDirectory: outputDir)
-        var removed: [String] = []
+        try ConfigStore.validateSafeOutputDirectory(outputDir)
+        let lockURL = configStore.lockFileURL(for: outputDir)
 
-        for (_, record) in manifest.proxies {
-            let url = URL(fileURLWithPath: record.proxyBundlePath)
-            if fm.fileExists(atPath: url.path) && ProxyGenerator.isSpotPinyinManagedBundle(at: url) {
-                try? fm.removeItem(at: url)
-                removed.append(url.path)
-            }
-        }
+        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds) {
+            let fm = FileManager.default
+            let canonicalOutDir = ConfigStore.canonicalDirectoryPath(outputDir)
+            let manifest = try configStore.loadManifest(outputDirectory: outputDir)
 
-        if let items = try? fm.contentsOfDirectory(at: outputDir, includingPropertiesForKeys: nil) {
-            for item in items where item.pathExtension.lowercased() == "app" {
-                if !removed.contains(item.path) && ProxyGenerator.isSpotPinyinManagedBundle(at: item) {
-                    try? fm.removeItem(at: item)
-                    removed.append(item.path)
+            var candidates: [URL] = []
+            for (_, record) in manifest.proxies {
+                let url = URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL
+                if ConfigStore.canonicalDirectoryPath(url.deletingLastPathComponent()) == canonicalOutDir {
+                    candidates.append(url)
                 }
             }
-        }
 
-        // Remove outputDir if now empty (ignoring .DS_Store)
-        if let remaining = try? fm.contentsOfDirectory(atPath: outputDir.path) {
-            let nonTrivial = remaining.filter { $0 != ".DS_Store" }
-            if nonTrivial.isEmpty {
-                try? fm.removeItem(at: outputDir)
+            if let items = try? fm.contentsOfDirectory(at: outputDir, includingPropertiesForKeys: nil) {
+                for item in items where item.pathExtension.lowercased() == "app" {
+                    let stdURL = item.standardizedFileURL
+                    if !candidates.contains(where: { $0.path.lowercased() == stdURL.path.lowercased() }) {
+                        candidates.append(stdURL)
+                    }
+                }
             }
-        }
 
-        if purgeConfig {
-            try? fm.removeItem(at: configStore.configDirectory)
-        } else if fm.fileExists(atPath: configStore.manifestFileURL.path) {
-            try? fm.removeItem(at: configStore.manifestFileURL)
-        }
+            var removed: [String] = []
+            var failed: [OperationFailure] = []
 
-        return removed.sorted()
-    }
+            for url in candidates {
+                guard ProxyGenerator.itemExistsOrIsSymlink(at: url) else { continue }
+                guard !ProxyGenerator.isSymbolicLink(at: url),
+                      ProxyGenerator.isSpotPinyinManagedBundle(at: url) else {
+                    continue
+                }
+                if dryRun {
+                    removed.append(url.path)
+                } else {
+                    do {
+                        try fm.removeItem(at: url)
+                        removed.append(url.path)
+                    } catch {
+                        failed.append(OperationFailure(
+                            path: url.path,
+                            operation: "uninstall",
+                            reason: error.localizedDescription
+                        ))
+                    }
+                }
+            }
 
-    private static func fnv1aHex(_ text: String) -> String {
-        var hash: UInt64 = 14695981039346656037
-        for byte in text.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1099511628211
+            var removedOutDir = false
+            if !dryRun, failed.isEmpty, let remaining = try? fm.contentsOfDirectory(atPath: outputDir.path) {
+                let nonTrivial = remaining.filter { $0 != ".DS_Store" }
+                if nonTrivial.isEmpty {
+                    do {
+                        try fm.removeItem(at: outputDir)
+                        removedOutDir = true
+                    } catch {
+                        // Non-fatal if directory itself couldn't be removed
+                    }
+                }
+            }
+
+            var purgedConfigPath: String? = nil
+            if purgeConfig {
+                purgedConfigPath = configStore.configDirectory.path
+                if !dryRun && failed.isEmpty && fm.fileExists(atPath: configStore.configDirectory.path) {
+                    do {
+                        try fm.removeItem(at: configStore.configDirectory)
+                    } catch {
+                        failed.append(OperationFailure(
+                            path: configStore.configDirectory.path,
+                            operation: "purge-config",
+                            reason: error.localizedDescription
+                        ))
+                    }
+                }
+            } else if !dryRun && failed.isEmpty {
+                do {
+                    try configStore.deleteManifest(for: outputDir)
+                } catch {
+                    failed.append(OperationFailure(
+                        path: configStore.manifestFileURL(for: outputDir).path,
+                        operation: "delete-manifest",
+                        reason: error.localizedDescription
+                    ))
+                }
+            }
+
+            return UninstallSummary(
+                removedPaths: removed.sorted(),
+                removedOutputDirectory: removedOutDir,
+                purgedConfigDirectory: purgedConfigPath,
+                failed: failed,
+                dryRun: dryRun
+            )
         }
-        return String(format: "%016llx", hash)
     }
 }

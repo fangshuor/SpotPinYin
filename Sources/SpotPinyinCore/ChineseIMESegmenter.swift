@@ -48,6 +48,10 @@ public enum ChineseIMESegmenter {
 
     private static let multiCharInitials: Set<String> = ["zh", "ch", "sh"]
 
+    public static func isStandardSyllable(_ token: String) -> Bool {
+        validSyllables.contains(token.lowercased())
+    }
+
     /// Generates Spotlight-indexable IME pre-edit variants (`U+0020` and `U+2006` separated)
     /// for a given Pinyin, initial, or English token/phrase.
     public static func generateIMEVariants(for text: String) -> [String] {
@@ -139,7 +143,8 @@ public enum ChineseIMESegmenter {
                 let candidate = String(chars[i..<(i + len)])
                 guard lookupSet.contains(candidate) else { continue }
 
-                // Handle ambiguous consonant boundary like "fangan" ("fang"+"an" vs "fan"+"gan") or "xianyu" ("xian"+"yu" vs "xi"+"an"+"yu")
+                // Handle ambiguous boundaries when `!preferCodaKeep`:
+                // 1) Nasal/r coda before vowel ("fangan" -> "fan"+"gan" vs "fang"+"an")
                 if !preferCodaKeep,
                    len >= 3,
                    let lastChar = candidate.last,
@@ -149,6 +154,24 @@ public enum ChineseIMESegmenter {
                     let shorter = String(candidate.dropLast())
                     if lookupSet.contains(shorter) {
                         continue
+                    }
+                }
+                // 2) Internal hiatus split inside a compound medial syllable ("xian" -> "xi"+"an", "kuai" -> "ku"+"ai")
+                if !preferCodaKeep, len >= 4 {
+                    var hiatusLeftLen: Int? = nil
+                    for splitPos in 2..<(len - 1) {
+                        let left = String(candidate.prefix(splitPos))
+                        let right = String(candidate.suffix(len - splitPos))
+                        if let rFirst = right.first,
+                           (rFirst == "a" || rFirst == "e" || rFirst == "o"),
+                           validSyllables.contains(left) && validSyllables.contains(right) {
+                            hiatusLeftLen = splitPos
+                            break
+                        }
+                    }
+                    if let splitLen = hiatusLeftLen {
+                        matchedLen = splitLen
+                        break
                     }
                 }
 

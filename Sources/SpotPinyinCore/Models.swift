@@ -1,9 +1,9 @@
 import Foundation
 
 public enum ProxyNamingStyle: String, Codable, CaseIterable, Sendable {
-    /// Automatically prevents duplicate Spotlight hits:
+    /// Smart duplicate reduction:
     /// - If the original app is already indexed in Chinese (e.g. `哔哩哔哩`), names the proxy in TitleCase Pinyin (`Bilibili.app`) and omits the exact Chinese title from alternate names.
-    /// - If the original app is indexed in English (e.g. `WeChat` or `Activity Monitor` on English macOS), names the proxy in Chinese (`微信.app`, `活动监视器.app`) so both Chinese and Pinyin queries match with zero overlap with English queries.
+    /// - If the original app is indexed in English (e.g. `WeChat` or `Activity Monitor` on English macOS), names the proxy in Chinese (`微信.app`, `活动监视器.app`).
     case auto
     /// Always name proxy bundles using TitleCase Pinyin (e.g. `Bilibili.app`, `Weixin.app`).
     case pinyin
@@ -73,6 +73,7 @@ public struct DiscoveredApp: Equatable, Codable, Sendable {
 
 public struct PinyinConversionResult: Equatable, Codable, Sendable {
     public let sourceText: String
+    public let normalizedSimplifiedText: String
     public let syllables: [String]
     public let fullPinyin: String
     public let spacedPinyin: String
@@ -80,10 +81,12 @@ public struct PinyinConversionResult: Equatable, Codable, Sendable {
     public let prefixes: [String]
     public let pureChineseFullPinyin: String?
     public let pureChineseInitials: String?
+    public let hybridAliases: [String]
     public let dictionaryAliases: [String]
 
     public init(
         sourceText: String,
+        normalizedSimplifiedText: String? = nil,
         syllables: [String],
         fullPinyin: String,
         spacedPinyin: String,
@@ -91,9 +94,11 @@ public struct PinyinConversionResult: Equatable, Codable, Sendable {
         prefixes: [String],
         pureChineseFullPinyin: String?,
         pureChineseInitials: String?,
+        hybridAliases: [String] = [],
         dictionaryAliases: [String]
     ) {
         self.sourceText = sourceText
+        self.normalizedSimplifiedText = normalizedSimplifiedText ?? sourceText
         self.syllables = syllables
         self.fullPinyin = fullPinyin
         self.spacedPinyin = spacedPinyin
@@ -101,6 +106,7 @@ public struct PinyinConversionResult: Equatable, Codable, Sendable {
         self.prefixes = prefixes
         self.pureChineseFullPinyin = pureChineseFullPinyin
         self.pureChineseInitials = pureChineseInitials
+        self.hybridAliases = hybridAliases
         self.dictionaryAliases = dictionaryAliases
     }
 
@@ -119,6 +125,7 @@ public struct AppAliasPlan: Equatable, Codable, Sendable {
     public let initials: String
     public let alternateNames: [String]
     public let userAliases: [String]
+    public let isEnglishIMEBridgeOnly: Bool
     public let fingerprint: String
 
     public init(
@@ -130,6 +137,7 @@ public struct AppAliasPlan: Equatable, Codable, Sendable {
         initials: String,
         alternateNames: [String],
         userAliases: [String],
+        isEnglishIMEBridgeOnly: Bool = false,
         fingerprint: String
     ) {
         self.app = app
@@ -140,6 +148,7 @@ public struct AppAliasPlan: Equatable, Codable, Sendable {
         self.initials = initials
         self.alternateNames = alternateNames
         self.userAliases = userAliases
+        self.isEnglishIMEBridgeOnly = isEnglishIMEBridgeOnly
         self.fingerprint = fingerprint
     }
 }
@@ -149,48 +158,68 @@ public struct UserAppOverride: Equatable, Codable, Sendable {
     public var customChineseName: String?
     public var extraAliases: [String]
     public var excluded: Bool
+    /// Per-app English IME bridge control (`true` = force enable, `false` = force disable, `nil` = follow global `includeEnglishIMEApps`).
+    public var enableEnglishIME: Bool?
 
     public init(
         pinyinOverride: String? = nil,
         customChineseName: String? = nil,
         extraAliases: [String] = [],
-        excluded: Bool = false
+        excluded: Bool = false,
+        enableEnglishIME: Bool? = nil
     ) {
         self.pinyinOverride = pinyinOverride
         self.customChineseName = customChineseName
         self.extraAliases = extraAliases
         self.excluded = excluded
+        self.enableEnglishIME = enableEnglishIME
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pinyinOverride = try c.decodeIfPresent(String.self, forKey: .pinyinOverride)
+        self.customChineseName = try c.decodeIfPresent(String.self, forKey: .customChineseName)
+        self.extraAliases = try c.decodeIfPresent([String].self, forKey: .extraAliases) ?? []
+        self.excluded = try c.decodeIfPresent(Bool.self, forKey: .excluded) ?? false
+        self.enableEnglishIME = try c.decodeIfPresent(Bool.self, forKey: .enableEnglishIME)
     }
 }
 
 public struct UserConfig: Equatable, Codable, Sendable {
+    public static let currentVersion = 2
+
     public var version: Int
     public var includeSystemApps: Bool
-    /// When true, also creates Chinese-IME syllable-bridge proxies for pure-English apps (e.g. Chrome, Cursor, Telegram)
-    /// so typing English app names while the Chinese IME candidate box is open still matches in Spotlight.
     public var includeEnglishIMEApps: Bool
     public var namingStyle: ProxyNamingStyle
+    public var maxScanDepth: Int
     public var outputDirectory: String?
     public var additionalScanDirectories: [String]
     /// Keyed by CFBundleIdentifier or canonical app name.
     public var appOverrides: [String: UserAppOverride]
+    /// Maps lowercase alias (e.g. "ts", "xitong") -> preferred target CFBundleIdentifier or app name.
+    public var preferredAliasOwners: [String: String]
 
     public init(
-        version: Int = 1,
+        version: Int = UserConfig.currentVersion,
         includeSystemApps: Bool = true,
         includeEnglishIMEApps: Bool = false,
         namingStyle: ProxyNamingStyle = .auto,
+        maxScanDepth: Int = 2,
         outputDirectory: String? = nil,
         additionalScanDirectories: [String] = [],
-        appOverrides: [String: UserAppOverride] = [:]
+        appOverrides: [String: UserAppOverride] = [:],
+        preferredAliasOwners: [String: String] = [:]
     ) {
         self.version = version
         self.includeSystemApps = includeSystemApps
         self.includeEnglishIMEApps = includeEnglishIMEApps
         self.namingStyle = namingStyle
+        self.maxScanDepth = max(0, min(5, maxScanDepth))
         self.outputDirectory = outputDirectory
         self.additionalScanDirectories = additionalScanDirectories
         self.appOverrides = appOverrides
+        self.preferredAliasOwners = preferredAliasOwners
     }
 
     public init(from decoder: Decoder) throws {
@@ -199,9 +228,12 @@ public struct UserConfig: Equatable, Codable, Sendable {
         self.includeSystemApps = try c.decodeIfPresent(Bool.self, forKey: .includeSystemApps) ?? true
         self.includeEnglishIMEApps = try c.decodeIfPresent(Bool.self, forKey: .includeEnglishIMEApps) ?? false
         self.namingStyle = try c.decodeIfPresent(ProxyNamingStyle.self, forKey: .namingStyle) ?? .auto
+        let rawDepth = try c.decodeIfPresent(Int.self, forKey: .maxScanDepth) ?? 2
+        self.maxScanDepth = max(0, min(5, rawDepth))
         self.outputDirectory = try c.decodeIfPresent(String.self, forKey: .outputDirectory)
         self.additionalScanDirectories = try c.decodeIfPresent([String].self, forKey: .additionalScanDirectories) ?? []
         self.appOverrides = try c.decodeIfPresent([String: UserAppOverride].self, forKey: .appOverrides) ?? [:]
+        self.preferredAliasOwners = try c.decodeIfPresent([String: String].self, forKey: .preferredAliasOwners) ?? [:]
     }
 }
 
@@ -246,7 +278,7 @@ public struct ManagedProxyRecord: Equatable, Codable, Sendable {
 }
 
 public struct SyncManifest: Equatable, Codable, Sendable {
-    public static let currentVersion = 1
+    public static let currentVersion = 2
     public var version: Int
     public var outputDirectory: String
     public var updatedAt: Date
@@ -263,6 +295,18 @@ public struct SyncManifest: Equatable, Codable, Sendable {
         self.outputDirectory = outputDirectory
         self.updatedAt = updatedAt
         self.proxies = proxies
+    }
+}
+
+public struct OperationFailure: Equatable, Codable, Sendable {
+    public let path: String
+    public let operation: String
+    public let reason: String
+
+    public init(path: String, operation: String, reason: String) {
+        self.path = path
+        self.operation = operation
+        self.reason = reason
     }
 }
 
@@ -284,8 +328,28 @@ public enum StringHelpers {
 
     public static func sanitizeFilename(_ name: String) -> String {
         let forbidden = CharacterSet(charactersIn: "/:\\?%*|\"<>")
-        let cleaned = name.components(separatedBy: forbidden).joined(separator: "-")
+        var cleaned = name.components(separatedBy: forbidden).joined(separator: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+        }
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? "AppProxy" : cleaned
+    }
+
+    public static func toSimplifiedChinese(_ text: String) -> String {
+        guard containsChinese(text) else { return text }
+        let mutable = NSMutableString(string: text)
+        CFStringTransform(mutable, nil, "Traditional-Simplified" as CFString, false)
+        return mutable as String
+    }
+
+    public static func fnv1aHex(_ text: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1099511628211
+        }
+        return String(format: "%016llx", hash)
     }
 }

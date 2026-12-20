@@ -1,8 +1,9 @@
 class Spotpinyin < Formula
-  desc "Add Pinyin, initials, and custom aliases to native macOS Spotlight"
+  desc "Search Chinese apps in macOS Spotlight without switching your keyboard"
   homepage "https://github.com/kevin/spotpinyin"
-  url "https://github.com/kevin/spotpinyin/releases/download/v0.1.0/spotpinyin-macos-universal.tar.gz"
-  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  url "https://github.com/kevin/spotpinyin/releases/download/v0.2.0/spotpinyin-macos-universal.tar.gz"
+  version "0.2.0"
+  sha256 "9027b62fd5c3842c632114c23057d35552d61450f53b5c59f589aa273efc692c"
   license "MIT"
 
   depends_on :macos
@@ -17,7 +18,10 @@ class Spotpinyin < Formula
       Generate Spotlight Pinyin search proxies for your installed Chinese & localized apps:
         spotpinyin sync
 
-      Remove all generated proxies at any time without affecting your original apps:
+      Verify Spotlight indexing health at any time:
+        spotpinyin doctor --verify-all
+
+      Remove all generated proxies without affecting your original apps:
         spotpinyin uninstall
     EOS
   end

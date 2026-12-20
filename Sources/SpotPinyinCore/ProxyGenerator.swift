@@ -1,26 +1,53 @@
 import Foundation
 import CoreServices
 
-public enum ProxyGeneratorError: LocalizedError {
+public enum ProxyGeneratorError: LocalizedError, Equatable {
     case launcherExecutableNotFound(searchedPaths: [String])
+    case unmanagedBundleConflict(path: String)
+    case symlinkConflict(path: String)
+    case pathOutsideOutputDirectory(path: String, outputDirectory: String)
+    case targetMismatchOnExistingProxy(path: String, existingTarget: String, plannedTarget: String)
     case codeSignFailed(bundlePath: String, output: String)
+    case atomicSwapFailed(bundlePath: String, reason: String)
 
     public var errorDescription: String? {
         switch self {
         case .launcherExecutableNotFound(let paths):
             return "SpotPinyinLauncher executable not found. Searched: \(paths.joined(separator: ", "))"
+        case .unmanagedBundleConflict(let path):
+            return "Refusing to overwrite non-SpotPinyin application at \(path)."
+        case .symlinkConflict(let path):
+            return "Refusing to overwrite or traverse symbolic link at \(path)."
+        case .pathOutsideOutputDirectory(let path, let outDir):
+            return "Refusing to write bundle '\(path)' outside managed directory '\(outDir)'."
+        case .targetMismatchOnExistingProxy(let path, let existing, let planned):
+            return "Existing proxy at \(path) targets '\(existing)', not '\(planned)'."
         case .codeSignFailed(let path, let output):
             return "Failed to ad-hoc codesign proxy bundle at \(path): \(output)"
+        case .atomicSwapFailed(let path, let reason):
+            return "Failed to atomically replace proxy bundle at \(path): \(reason)"
         }
     }
+}
+
+public struct ManagedBundleInspection: Equatable, Sendable {
+    public let isManaged: Bool
+    public let proxyBundleIdentifier: String?
+    public let targetBundleIdentifier: String?
+    public let targetPath: String?
 }
 
 public struct ProxyGenerator: Sendable {
     public static let launcherBinaryName = "SpotPinyinLauncher"
     public let explicitLauncherURL: URL?
+    public let codesignExecutable: String
 
-    public init(explicitLauncherURL: URL? = nil) {
+    public init(
+        explicitLauncherURL: URL? = nil,
+        codesignExecutable: String = "/usr/bin/codesign"
+    ) {
         self.explicitLauncherURL = explicitLauncherURL
+        self.codesignExecutable = codesignExecutable
     }
 
     /// Locates the companion `SpotPinyinLauncher` Mach-O binary next to `spotpinyin`,
@@ -31,28 +58,46 @@ public struct ProxyGenerator: Sendable {
 
         if let explicit = explicitLauncherURL {
             candidates.append(explicit)
+        } else {
+            let arg0 = URL(fileURLWithPath: CommandLine.arguments[0])
+            let resolvedArg0 = arg0.resolvingSymlinksInPath()
+
+            for execURL in [arg0, resolvedArg0] {
+                let dir = execURL.deletingLastPathComponent()
+                candidates.append(dir.appendingPathComponent(Self.launcherBinaryName))
+                candidates.append(dir.deletingLastPathComponent().appendingPathComponent("libexec/\(Self.launcherBinaryName)"))
+            }
+
+            let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+            #if DEBUG
+            let buildDirs = [
+                ".build/out/Products/Debug",
+                ".build/debug",
+                ".build/arm64-apple-macosx/debug",
+                ".build/x86_64-apple-macosx/debug",
+                ".build/out/Products/Release",
+                ".build/apple/Products/Release",
+                ".build/release",
+                ".build/arm64-apple-macosx/release",
+                ".build/x86_64-apple-macosx/release"
+            ]
+            #else
+            let buildDirs = [
+                ".build/out/Products/Release",
+                ".build/apple/Products/Release",
+                ".build/release",
+                ".build/arm64-apple-macosx/release",
+                ".build/x86_64-apple-macosx/release",
+                ".build/out/Products/Debug",
+                ".build/debug",
+                ".build/arm64-apple-macosx/debug",
+                ".build/x86_64-apple-macosx/debug"
+            ]
+            #endif
+            for rel in buildDirs {
+                candidates.append(cwd.appendingPathComponent("\(rel)/\(Self.launcherBinaryName)"))
+            }
         }
-
-        let arg0 = URL(fileURLWithPath: CommandLine.arguments[0])
-        let resolvedArg0 = arg0.resolvingSymlinksInPath()
-
-        for execURL in [arg0, resolvedArg0] {
-            let dir = execURL.deletingLastPathComponent()
-            candidates.append(dir.appendingPathComponent(Self.launcherBinaryName))
-            candidates.append(dir.deletingLastPathComponent().appendingPathComponent("libexec/\(Self.launcherBinaryName)"))
-        }
-
-        // Fallback for `swift test` where current executable is xctest inside Xcode.app
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
-        candidates.append(cwd.appendingPathComponent(".build/out/Products/Release/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/out/Products/Debug/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/apple/Products/Release/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/debug/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/release/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/arm64-apple-macosx/debug/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/arm64-apple-macosx/release/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/x86_64-apple-macosx/debug/\(Self.launcherBinaryName)"))
-        candidates.append(cwd.appendingPathComponent(".build/x86_64-apple-macosx/release/\(Self.launcherBinaryName)"))
 
         var searched: [String] = []
         for url in candidates {
@@ -68,19 +113,54 @@ public struct ProxyGenerator: Sendable {
         throw ProxyGeneratorError.launcherExecutableNotFound(searchedPaths: searched)
     }
 
-    /// Generates a lightweight, ad-hoc signed `LSUIElement` proxy `.app` bundle.
+    /// Generates a lightweight, ad-hoc signed `LSUIElement` proxy `.app` bundle with strict overwrite protection
+    /// and atomic replacement (`FileManager.replaceItemAt`) so existing proxies survive build/sign failures.
     @discardableResult
     public func generateProxyBundle(
         plan: AppAliasPlan,
         in outputDirectory: URL,
-        launcherURL: URL? = nil
+        launcherURL: URL? = nil,
+        allowManagedTargetRebind: Bool = false
     ) throws -> URL {
+        try ConfigStore.validateSafeOutputDirectory(outputDirectory)
+
         let fm = FileManager.default
         let resolvedLauncher = try launcherURL ?? locateLauncherExecutable()
         try fm.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
 
-        let finalBundleURL = outputDirectory.appendingPathComponent("\(plan.proxyBundleName).app", isDirectory: true)
-        let stagingBundleURL = outputDirectory.appendingPathComponent(".\(plan.proxyBundleName).tmp-\(UUID().uuidString.prefix(8)).app", isDirectory: true)
+        let safeDirPath = ConfigStore.canonicalDirectoryPath(outputDirectory)
+        let finalBundleURL = outputDirectory.appendingPathComponent("\(plan.proxyBundleName).app", isDirectory: true).standardizedFileURL
+        let finalParentPath = ConfigStore.canonicalDirectoryPath(finalBundleURL.deletingLastPathComponent())
+
+        guard finalParentPath == safeDirPath else {
+            throw ProxyGeneratorError.pathOutsideOutputDirectory(path: finalBundleURL.path, outputDirectory: safeDirPath)
+        }
+
+        // Pre-flight safety check BEFORE creating or modifying anything:
+        // Never overwrite symlinks or unmanaged user applications (even with --force).
+        if Self.itemExistsOrIsSymlink(at: finalBundleURL) {
+            if Self.isSymbolicLink(at: finalBundleURL) {
+                throw ProxyGeneratorError.symlinkConflict(path: finalBundleURL.path)
+            }
+            let inspection = Self.inspectBundle(at: finalBundleURL)
+            guard inspection.isManaged else {
+                throw ProxyGeneratorError.unmanagedBundleConflict(path: finalBundleURL.path)
+            }
+            if !allowManagedTargetRebind,
+               let existingTarget = inspection.targetBundleIdentifier,
+               existingTarget != plan.app.bundleIdentifier {
+                throw ProxyGeneratorError.targetMismatchOnExistingProxy(
+                    path: finalBundleURL.path,
+                    existingTarget: existingTarget,
+                    plannedTarget: plan.app.bundleIdentifier
+                )
+            }
+        }
+
+        let stagingBundleURL = outputDirectory.appendingPathComponent(
+            ".\(plan.proxyBundleName).staging-\(UUID().uuidString.prefix(8)).app",
+            isDirectory: true
+        )
 
         defer {
             try? fm.removeItem(at: stagingBundleURL)
@@ -133,17 +213,31 @@ public struct ProxyGenerator: Sendable {
         let plistData = try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
         try plistData.write(to: contentsDir.appendingPathComponent("Info.plist"), options: .atomic)
 
-        // 4. Ad-hoc sign bundle so Gatekeeper and LaunchServices accept it cleanly
-        let signResult = ProcessRunner.run("/usr/bin/codesign", ["--force", "--sign", "-", stagingBundleURL.path])
+        // 4. Ad-hoc sign staging bundle and verify signature BEFORE touching existing bundle
+        let signResult = ProcessRunner.run(codesignExecutable, ["--force", "--sign", "-", stagingBundleURL.path])
         if signResult.exitCode != 0 {
             throw ProxyGeneratorError.codeSignFailed(bundlePath: finalBundleURL.path, output: signResult.output)
         }
-
-        // 5. Atomically swap into place
-        if fm.fileExists(atPath: finalBundleURL.path) {
-            try fm.removeItem(at: finalBundleURL)
+        let verifyResult = ProcessRunner.run(codesignExecutable, ["--verify", "--deep", "--strict", stagingBundleURL.path])
+        if verifyResult.exitCode != 0 {
+            throw ProxyGeneratorError.codeSignFailed(bundlePath: finalBundleURL.path, output: verifyResult.output)
         }
-        try fm.moveItem(at: stagingBundleURL, to: finalBundleURL)
+
+        // 5. True atomic swap into place (existing proxy stays intact if replaceItemAt fails)
+        do {
+            if Self.itemExistsOrIsSymlink(at: finalBundleURL) {
+                _ = try fm.replaceItemAt(
+                    finalBundleURL,
+                    withItemAt: stagingBundleURL,
+                    backupItemName: nil,
+                    options: []
+                )
+            } else {
+                try fm.moveItem(at: stagingBundleURL, to: finalBundleURL)
+            }
+        } catch {
+            throw ProxyGeneratorError.atomicSwapFailed(bundlePath: finalBundleURL.path, reason: error.localizedDescription)
+        }
 
         // 6. Register with LaunchServices
         LSRegisterURL(finalBundleURL as CFURL, true)
@@ -156,20 +250,56 @@ public struct ProxyGenerator: Sendable {
         _ = ProcessRunner.run("/usr/bin/mdimport", [directory.path])
     }
 
-    public static func isSpotPinyinManagedBundle(at url: URL) -> Bool {
-        let infoURL = url.appendingPathComponent("Contents/Info.plist")
-        guard let data = try? Data(contentsOf: infoURL),
-              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+    public static func isSymbolicLink(at url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let type = attrs[.type] as? FileAttributeType else {
             return false
         }
-        if let managed = plist["SpotPinyinManaged"] as? Bool, managed {
+        return type == .typeSymbolicLink
+    }
+
+    public static func itemExistsOrIsSymlink(at url: URL) -> Bool {
+        if FileManager.default.fileExists(atPath: url.path) {
             return true
         }
-        if let bid = plist["CFBundleIdentifier"] as? String,
-           bid.hasPrefix(AppScanner.proxyBundleIDPrefix) {
-            return true
+        return (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
+    }
+
+    public static func inspectBundle(at url: URL) -> ManagedBundleInspection {
+        if isSymbolicLink(at: url) {
+            return ManagedBundleInspection(isManaged: false, proxyBundleIdentifier: nil, targetBundleIdentifier: nil, targetPath: nil)
         }
-        return false
+        let contentsURL = url.appendingPathComponent("Contents", isDirectory: true)
+        if isSymbolicLink(at: contentsURL) {
+            return ManagedBundleInspection(isManaged: false, proxyBundleIdentifier: nil, targetBundleIdentifier: nil, targetPath: nil)
+        }
+        let infoURL = contentsURL.appendingPathComponent("Info.plist")
+        if isSymbolicLink(at: infoURL) {
+            return ManagedBundleInspection(isManaged: false, proxyBundleIdentifier: nil, targetBundleIdentifier: nil, targetPath: nil)
+        }
+        guard let data = try? Data(contentsOf: infoURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return ManagedBundleInspection(isManaged: false, proxyBundleIdentifier: nil, targetBundleIdentifier: nil, targetPath: nil)
+        }
+
+        let hasManagedFlag = (plist["SpotPinyinManaged"] as? Bool) == true
+        let bid = plist["CFBundleIdentifier"] as? String
+        let hasManagedPrefix = bid?.hasPrefix(AppScanner.proxyBundleIDPrefix) == true
+        let targetBID = plist["SpotPinyinTargetBundleID"] as? String
+        let targetPath = plist["SpotPinyinTargetPath"] as? String
+
+        // Require BOTH SpotPinyinManaged == true AND the dedicated proxy bundle ID prefix
+        let isManaged = hasManagedFlag && hasManagedPrefix
+        return ManagedBundleInspection(
+            isManaged: isManaged,
+            proxyBundleIdentifier: bid,
+            targetBundleIdentifier: targetBID,
+            targetPath: targetPath
+        )
+    }
+
+    public static func isSpotPinyinManagedBundle(at url: URL) -> Bool {
+        inspectBundle(at: url).isManaged
     }
 }
 

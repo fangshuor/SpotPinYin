@@ -1,3 +1,4 @@
+import CoreServices
 import Foundation
 
 public struct DoctorCheckItem: Equatable, Sendable {
@@ -5,6 +6,8 @@ public struct DoctorCheckItem: Equatable, Sendable {
         case pass = "PASS"
         case warn = "WARN"
         case fail = "FAIL"
+        case unavailable = "UNAVAILABLE"
+        case skip = "SKIP"
     }
 
     public let name: String
@@ -18,12 +21,47 @@ public struct DoctorCheckItem: Equatable, Sendable {
     }
 }
 
+public struct ProxyVerificationRow: Equatable, Sendable {
+    public let chineseName: String
+    public let proxyBundleName: String
+    public let pinyinStatus: DoctorCheckItem.Status
+    public let initialsStatus: DoctorCheckItem.Status
+    public let imeStatus: DoctorCheckItem.Status
+    public let signatureStatus: DoctorCheckItem.Status
+
+    public init(
+        chineseName: String,
+        proxyBundleName: String,
+        pinyinStatus: DoctorCheckItem.Status,
+        initialsStatus: DoctorCheckItem.Status,
+        imeStatus: DoctorCheckItem.Status,
+        signatureStatus: DoctorCheckItem.Status
+    ) {
+        self.chineseName = chineseName
+        self.proxyBundleName = proxyBundleName
+        self.pinyinStatus = pinyinStatus
+        self.initialsStatus = initialsStatus
+        self.imeStatus = imeStatus
+        self.signatureStatus = signatureStatus
+    }
+}
+
 public struct DoctorReport: Equatable, Sendable {
+    public let spotlightServiceAvailable: Bool
     public let checks: [DoctorCheckItem]
     public let aliasCollisions: [String: [String]]
+    public let verificationRows: [ProxyVerificationRow]
 
     public var hasFailures: Bool {
-        checks.contains { $0.status == .fail }
+        if checks.contains(where: { $0.status == .fail }) {
+            return true
+        }
+        return verificationRows.contains { row in
+            row.pinyinStatus == .fail
+            || row.initialsStatus == .fail
+            || row.imeStatus == .fail
+            || row.signatureStatus == .fail
+        }
     }
 }
 
@@ -42,21 +80,40 @@ public struct DoctorService: Sendable {
     public func runDiagnostics(
         config: UserConfig,
         outputDirectoryOverride: String? = nil,
-        verifyQuery: String? = nil
+        verifyQuery: String? = nil,
+        verifyAll: Bool = false
     ) -> DoctorReport {
         let fm = FileManager.default
         var checks: [DoctorCheckItem] = []
         let outputDir = configStore.resolveOutputDirectory(config: config, cliOverride: outputDirectoryOverride)
 
-        // 1. Spotlight indexing status
+        // 1. Spotlight indexing service availability check (distinguishes sandbox/IPC unavailability from actual failure)
         let mdutil = ProcessRunner.run("/usr/bin/mdutil", ["-s", "/"])
         let mdOut = mdutil.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if mdOut.localizedCaseInsensitiveContains("Indexing enabled") {
+        let probeItem = MDItemCreateWithURL(kCFAllocatorDefault, URL(fileURLWithPath: "/System/Applications/Calculator.app") as CFURL)
+            ?? MDItemCreateWithURL(kCFAllocatorDefault, URL(fileURLWithPath: "/Applications") as CFURL)
+
+        let spotlightAvailable: Bool
+        if mdOut.localizedCaseInsensitiveContains("Indexing enabled") && probeItem != nil {
+            spotlightAvailable = true
             checks.append(DoctorCheckItem(name: "Spotlight Root Index", status: .pass, detail: "Indexing enabled on /"))
-        } else if mdOut.localizedCaseInsensitiveContains("disabled") {
+        } else if mdOut.localizedCaseInsensitiveContains("Spotlight server is disabled") || probeItem == nil {
+            spotlightAvailable = false
+            checks.append(DoctorCheckItem(
+                name: "Spotlight Root Index",
+                status: .unavailable,
+                detail: "Spotlight daemon (mds) is unreachable from current execution environment (\(mdOut.isEmpty ? "IPC unavailable" : mdOut))"
+            ))
+        } else if mdOut.localizedCaseInsensitiveContains("Indexing disabled") {
+            spotlightAvailable = false
             checks.append(DoctorCheckItem(name: "Spotlight Root Index", status: .fail, detail: mdOut))
         } else {
-            checks.append(DoctorCheckItem(name: "Spotlight Root Index", status: .warn, detail: mdOut.isEmpty ? "Could not query mdutil status" : mdOut))
+            spotlightAvailable = (probeItem != nil)
+            checks.append(DoctorCheckItem(
+                name: "Spotlight Root Index",
+                status: spotlightAvailable ? .warn : .unavailable,
+                detail: mdOut.isEmpty ? "Could not confirm mdutil status" : mdOut
+            ))
         }
 
         // 2. Companion Launcher executable check
@@ -68,64 +125,122 @@ public struct DoctorService: Sendable {
         }
 
         // 3. Output directory & .noindex guard
-        if outputDir.path.contains(".noindex") || outputDir.lastPathComponent.hasPrefix(".") {
-            checks.append(DoctorCheckItem(
-                name: "Proxy Directory Visibility",
-                status: .fail,
-                detail: "\(outputDir.path) is hidden or marked .noindex; Spotlight will not index it."
-            ))
-        } else if fm.fileExists(atPath: outputDir.path) {
-            let noIndexMarker = outputDir.appendingPathComponent(".metadata_never_index")
-            if fm.fileExists(atPath: noIndexMarker.path) {
+        do {
+            try ConfigStore.validateSafeOutputDirectory(outputDir)
+            if outputDir.path.contains(".noindex") || outputDir.lastPathComponent.hasPrefix(".") {
                 checks.append(DoctorCheckItem(
                     name: "Proxy Directory Visibility",
                     status: .fail,
-                    detail: ".metadata_never_index exists inside \(outputDir.path)"
+                    detail: "\(outputDir.path) is hidden or marked .noindex; Spotlight will not index it."
                 ))
+            } else if fm.fileExists(atPath: outputDir.path) {
+                let noIndexMarker = outputDir.appendingPathComponent(".metadata_never_index")
+                if fm.fileExists(atPath: noIndexMarker.path) {
+                    checks.append(DoctorCheckItem(
+                        name: "Proxy Directory Visibility",
+                        status: .fail,
+                        detail: ".metadata_never_index exists inside \(outputDir.path)"
+                    ))
+                } else {
+                    checks.append(DoctorCheckItem(
+                        name: "Proxy Directory Visibility",
+                        status: .pass,
+                        detail: "\(outputDir.path) is visible to Spotlight"
+                    ))
+                }
             } else {
                 checks.append(DoctorCheckItem(
                     name: "Proxy Directory Visibility",
-                    status: .pass,
-                    detail: "\(outputDir.path) is visible to Spotlight"
+                    status: .warn,
+                    detail: "\(outputDir.path) has not been created yet (run `spotpinyin sync`)"
                 ))
             }
-        } else {
+        } catch {
             checks.append(DoctorCheckItem(
                 name: "Proxy Directory Visibility",
-                status: .warn,
-                detail: "\(outputDir.path) has not been created yet (run `spotpinyin sync`)"
+                status: .fail,
+                detail: error.localizedDescription
             ))
         }
 
-        // 4. Inspect synced proxies: code signatures, orphaned targets, Spotlight metadata, and alias collisions
-        let manifest = configStore.loadManifest(outputDirectory: outputDir)
+        // 4. Inspect manifest & synced proxies
+        let manifest: SyncManifest
+        do {
+            manifest = try configStore.loadManifest(outputDirectory: outputDir)
+        } catch {
+            checks.append(DoctorCheckItem(name: "Manifest Integrity", status: .fail, detail: error.localizedDescription))
+            return DoctorReport(
+                spotlightServiceAvailable: spotlightAvailable,
+                checks: checks,
+                aliasCollisions: [:],
+                verificationRows: []
+            )
+        }
+        checks.append(DoctorCheckItem(
+            name: "Manifest Integrity",
+            status: .pass,
+            detail: configStore.manifestFileURL(for: outputDir).path
+        ))
+
         var brokenTargets: [String] = []
         var missingProxies: [String] = []
         var invalidSignatures: [String] = []
         var unindexedProxies: [String] = []
         var keywordToApps: [String: [String]] = [:]
+        var verificationRows: [ProxyVerificationRow] = []
 
-        for (_, record) in manifest.proxies.sorted(by: { $0.value.chineseName < $1.value.chineseName }) {
+        let sortedRecords = manifest.proxies.values.sorted {
+            $0.chineseName.localizedStandardCompare($1.chineseName) == .orderedAscending
+        }
+
+        for record in sortedRecords {
             if !fm.fileExists(atPath: record.targetPath) {
                 brokenTargets.append("\(record.chineseName) -> missing \(record.targetPath)")
             }
             if !fm.fileExists(atPath: record.proxyBundlePath) {
                 missingProxies.append(record.proxyBundlePath)
+                if verifyAll {
+                    verificationRows.append(ProxyVerificationRow(
+                        chineseName: record.chineseName,
+                        proxyBundleName: record.proxyBundleName,
+                        pinyinStatus: .fail,
+                        initialsStatus: .fail,
+                        imeStatus: .fail,
+                        signatureStatus: .fail
+                    ))
+                }
                 continue
             }
 
             let verifySign = ProcessRunner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", record.proxyBundlePath])
-            if verifySign.exitCode != 0 {
+            let sigPassed = (verifySign.exitCode == 0)
+            if !sigPassed {
                 invalidSignatures.append(record.proxyBundleName)
             }
 
-            let mdls = ProcessRunner.run("/usr/bin/mdls", ["-name", "kMDItemContentType", "-name", "kMDItemAlternateNames", record.proxyBundlePath])
-            if !mdls.output.contains("com.apple.application-bundle") {
-                unindexedProxies.append(record.proxyBundleName)
+            if spotlightAvailable {
+                let proxyURL = URL(fileURLWithPath: record.proxyBundlePath)
+                if let mdItem = MDItemCreateWithURL(kCFAllocatorDefault, proxyURL as CFURL),
+                   let contentType = MDItemCopyAttribute(mdItem, kMDItemContentType) as? String,
+                   contentType == "com.apple.application-bundle" {
+                    // Indexed as application bundle
+                } else {
+                    unindexedProxies.append(record.proxyBundleName)
+                }
             }
 
-            for kw in record.alternateNames {
+            for kw in record.alternateNames where !kw.contains(" ") && !kw.contains(ChineseIMESegmenter.sixPerEmSpace) {
                 keywordToApps[kw.lowercased(), default: []].append(record.chineseName)
+            }
+
+            if verifyAll {
+                let row = verifySingleProxy(
+                    record: record,
+                    outputDirectory: outputDir,
+                    spotlightAvailable: spotlightAvailable,
+                    signaturePassed: sigPassed
+                )
+                verificationRows.append(row)
             }
         }
 
@@ -147,29 +262,139 @@ public struct DoctorService: Sendable {
                 status: invalidSignatures.isEmpty ? .pass : .fail,
                 detail: invalidSignatures.isEmpty ? "All proxy bundles pass codesign verification" : "Invalid signatures: \(invalidSignatures.joined(separator: ", "))"
             ))
-            checks.append(DoctorCheckItem(
-                name: "Spotlight Bundle Indexing",
-                status: unindexedProxies.isEmpty ? .pass : .warn,
-                detail: unindexedProxies.isEmpty ? "All proxy bundles indexed as com.apple.application-bundle" : "Pending indexing: \(unindexedProxies.joined(separator: ", "))"
-            ))
+            if spotlightAvailable {
+                checks.append(DoctorCheckItem(
+                    name: "Spotlight Bundle Indexing",
+                    status: unindexedProxies.isEmpty ? .pass : .warn,
+                    detail: unindexedProxies.isEmpty ? "All proxy bundles indexed as com.apple.application-bundle" : "Pending indexing: \(unindexedProxies.joined(separator: ", "))"
+                ))
+            } else {
+                checks.append(DoctorCheckItem(
+                    name: "Spotlight Bundle Indexing",
+                    status: .unavailable,
+                    detail: "Skipped live index attribute check because Spotlight service is unavailable"
+                ))
+            }
         }
 
-        // 5. Optional live query verification via mdfind
+        // 5. Optional single query verification
         if let query = verifyQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
-            let pred = "kMDItemContentTypeTree == 'com.apple.application-bundle' && (kMDItemDisplayName == '\(query)*'cd || kMDItemAlternateNames == '\(query)*'cd)"
-            let mdfind = ProcessRunner.run("/usr/bin/mdfind", [pred])
-            let hits = mdfind.output
-                .split(separator: "\n")
-                .map(String.init)
-                .filter { !$0.contains("[UserQueryParser]") && !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-            if hits.isEmpty {
-                checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .warn, detail: "No application-bundle match returned by mdfind"))
+            if !spotlightAvailable {
+                checks.append(DoctorCheckItem(
+                    name: "Live Query '\(query)'",
+                    status: .unavailable,
+                    detail: "Spotlight service is unavailable in current environment"
+                ))
             } else {
-                checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .pass, detail: "Matched: \(hits.joined(separator: ", "))"))
+                let hits = Self.executeSpotlightAppQuery(keyword: query, scopeDirectory: nil)
+                if hits.isEmpty {
+                    checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .warn, detail: "No application-bundle match returned by Spotlight"))
+                } else {
+                    checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .pass, detail: "Matched: \(hits.joined(separator: ", "))"))
+                }
             }
         }
 
         let collisions = keywordToApps.filter { $0.value.count > 1 }
-        return DoctorReport(checks: checks, aliasCollisions: collisions)
+        return DoctorReport(
+            spotlightServiceAvailable: spotlightAvailable,
+            checks: checks,
+            aliasCollisions: collisions,
+            verificationRows: verificationRows
+        )
+    }
+
+    private func verifySingleProxy(
+        record: ManagedProxyRecord,
+        outputDirectory: URL,
+        spotlightAvailable: Bool,
+        signaturePassed: Bool
+    ) -> ProxyVerificationRow {
+        let sigStatus: DoctorCheckItem.Status = signaturePassed ? .pass : .fail
+        guard spotlightAvailable else {
+            return ProxyVerificationRow(
+                chineseName: record.chineseName,
+                proxyBundleName: record.proxyBundleName,
+                pinyinStatus: .unavailable,
+                initialsStatus: .unavailable,
+                imeStatus: .unavailable,
+                signatureStatus: sigStatus
+            )
+        }
+
+        let expectedPath = URL(fileURLWithPath: record.proxyBundlePath).resolvingSymlinksInPath().standardizedFileURL.path
+
+        // 1. Verify full Pinyin
+        let pinyinStatus: DoctorCheckItem.Status
+        if record.fullPinyin.isEmpty {
+            pinyinStatus = .skip
+        } else if record.alternateNames.contains(where: { $0.caseInsensitiveCompare(record.fullPinyin) == .orderedSame })
+            || record.proxyBundleName.caseInsensitiveCompare(record.fullPinyin) == .orderedSame {
+            let hits = Self.executeSpotlightAppQuery(keyword: record.fullPinyin, scopeDirectory: outputDirectory)
+            pinyinStatus = hits.contains(expectedPath) ? .pass : .warn
+        } else {
+            // Full Pinyin might match original app or was excluded by prefer
+            pinyinStatus = .skip
+        }
+
+        // 2. Verify initials
+        let initialsStatus: DoctorCheckItem.Status
+        if record.initials.count < 2 || !record.alternateNames.contains(where: { $0.caseInsensitiveCompare(record.initials) == .orderedSame }) {
+            initialsStatus = .skip
+        } else {
+            let hits = Self.executeSpotlightAppQuery(keyword: record.initials, scopeDirectory: outputDirectory)
+            initialsStatus = hits.contains(expectedPath) ? .pass : .warn
+        }
+
+        // 3. Verify IME U+2006 variant
+        let imeStatus: DoctorCheckItem.Status
+        if let imeKeyword = record.alternateNames.first(where: { $0.contains(ChineseIMESegmenter.sixPerEmSpace) }) {
+            let hits = Self.executeSpotlightAppQuery(keyword: imeKeyword, scopeDirectory: outputDirectory)
+            imeStatus = hits.contains(expectedPath) ? .pass : .warn
+        } else {
+            imeStatus = .skip
+        }
+
+        return ProxyVerificationRow(
+            chineseName: record.chineseName,
+            proxyBundleName: record.proxyBundleName,
+            pinyinStatus: pinyinStatus,
+            initialsStatus: initialsStatus,
+            imeStatus: imeStatus,
+            signatureStatus: sigStatus
+        )
+    }
+
+    /// Executes an in-process synchronous CoreServices `MDQuery` verifying real Spotlight `mds` index hits.
+    public static func executeSpotlightAppQuery(keyword: String, scopeDirectory: URL?) -> Set<String> {
+        let escaped = keyword
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let queryString = "kMDItemContentTypeTree == \"com.apple.application-bundle\" && (kMDItemDisplayName == \"\(escaped)*\"cd || kMDItemAlternateNames == \"\(escaped)*\"cd)" as CFString
+
+        guard let query = MDQueryCreate(kCFAllocatorDefault, queryString, nil, nil) else {
+            return []
+        }
+
+        if let dir = scopeDirectory {
+            let scope = [dir.standardizedFileURL.path as CFString] as CFArray
+            MDQuerySetSearchScope(query, scope, 0)
+        }
+
+        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else {
+            return []
+        }
+
+        let count = MDQueryGetResultCount(query)
+        var matchedPaths = Set<String>()
+        for idx in 0..<count {
+            guard let rawPtr = MDQueryGetResultAtIndex(query, idx) else { continue }
+            let item = Unmanaged<MDItem>.fromOpaque(rawPtr).takeUnretainedValue()
+            if let path = MDItemCopyAttribute(item, kMDItemPath) as? String {
+                let normalized = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+                matchedPaths.insert(normalized)
+            }
+        }
+        return matchedPaths
     }
 }

@@ -12,6 +12,7 @@ public struct PinyinEngine: Sendable {
         guard !trimmed.isEmpty else {
             return PinyinConversionResult(
                 sourceText: text,
+                normalizedSimplifiedText: "",
                 syllables: [],
                 fullPinyin: "",
                 spacedPinyin: "",
@@ -19,12 +20,19 @@ public struct PinyinEngine: Sendable {
                 prefixes: [],
                 pureChineseFullPinyin: nil,
                 pureChineseInitials: nil,
+                hybridAliases: [],
                 dictionaryAliases: []
             )
         }
 
+        // Normalize Traditional Chinese -> Simplified Chinese (e.g. "網易雲音樂" -> "网易云音乐")
+        // so both BuiltinDictionary and phrasePolyphones match Traditional Chinese app names automatically.
+        let simplified = StringHelpers.toSimplifiedChinese(trimmed)
+
         var dictAliases: [String] = []
-        if let entry = BuiltinDictionary.appsByChineseName[trimmed] {
+        let dictEntry = BuiltinDictionary.appsByChineseName[trimmed]
+            ?? BuiltinDictionary.appsByChineseName[simplified]
+        if let entry = dictEntry {
             dictAliases.append(contentsOf: entry.aliases)
         }
         if let bid = bundleIdentifier, let extra = BuiltinDictionary.extraAliasesByBundleID[bid] {
@@ -41,10 +49,10 @@ public struct PinyinEngine: Sendable {
             } else {
                 syllables = [overrideText.lowercased()]
             }
-        } else if let entry = BuiltinDictionary.appsByChineseName[trimmed] {
+        } else if let entry = dictEntry {
             syllables = entry.syllables
         } else {
-            let transformed = Self.transformToSyllables(trimmed)
+            let transformed = Self.transformToSyllables(simplified)
             syllables = transformed.primary
             if let vAlt = transformed.vVariant, vAlt != transformed.primary {
                 vVariantAliases.append(vAlt.joined())
@@ -69,11 +77,13 @@ public struct PinyinEngine: Sendable {
             }
         }
 
-        // Pure-Chinese extraction for mixed English + Chinese app names (e.g. "iPhone镜像" -> "jingxiang", "jx")
-        let pureChinese = Self.extractChineseOnly(trimmed)
+        // Pure-Chinese & Hybrid partial Pinyin + English extraction for mixed names (e.g. "iPhone镜像" -> "jingxiang", "jx", "iphonejx")
+        let pureChinese = Self.extractChineseOnly(simplified)
         var pureChineseFull: String? = nil
         var pureChineseInit: String? = nil
-        if !pureChinese.isEmpty && pureChinese != trimmed {
+        var hybridAliases: [String] = []
+
+        if !pureChinese.isEmpty && pureChinese != simplified {
             let zhSyllables = BuiltinDictionary.appsByChineseName[pureChinese]?.syllables
                 ?? Self.transformToSyllables(pureChinese).primary
             let zhFull = zhSyllables.joined()
@@ -84,13 +94,20 @@ public struct PinyinEngine: Sendable {
             if zhInit.count >= 2 && zhInit != initials {
                 pureChineseInit = zhInit
             }
+
+            // Build hybrid combinations keeping Latin tokens intact and abbreviating Chinese runs to initials
+            let hybrid = Self.buildHybridLatinAndInitials(from: simplified)
+            if !hybrid.isEmpty && hybrid != fullPinyin && hybrid != initials {
+                hybridAliases.append(hybrid)
+            }
         }
 
         var mergedAliases = Self.deduplicatePreservingOrder(dictAliases + vVariantAliases)
-        mergedAliases.removeAll { $0 == fullPinyin || $0 == initials }
+        mergedAliases.removeAll { $0 == fullPinyin || $0 == initials || hybridAliases.contains($0) }
 
         return PinyinConversionResult(
             sourceText: trimmed,
+            normalizedSimplifiedText: simplified,
             syllables: syllables,
             fullPinyin: fullPinyin,
             spacedPinyin: spacedPinyin,
@@ -98,6 +115,7 @@ public struct PinyinEngine: Sendable {
             prefixes: prefixes,
             pureChineseFullPinyin: pureChineseFull,
             pureChineseInitials: pureChineseInit,
+            hybridAliases: hybridAliases,
             dictionaryAliases: mergedAliases
         )
     }
@@ -107,6 +125,50 @@ public struct PinyinEngine: Sendable {
     private enum Segment {
         case raw(String)
         case syllables([String])
+    }
+
+    private static func buildHybridLatinAndInitials(from simplifiedText: String) -> String {
+        enum RunKind { case ascii, han }
+        var runs: [(kind: RunKind, value: String)] = []
+
+        for scalar in simplifiedText.unicodeScalars {
+            if scalar.isASCII && CharacterSet.alphanumerics.contains(scalar) {
+                let ch = String(scalar).lowercased()
+                if runs.last?.kind == .ascii {
+                    runs[runs.count - 1].value.append(ch)
+                } else {
+                    runs.append((.ascii, ch))
+                }
+            } else if (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || (0x20000...0x2A6DF).contains(scalar.value)
+                || (0xF900...0xFAFF).contains(scalar.value) {
+                let ch = String(scalar)
+                if runs.last?.kind == .han {
+                    runs[runs.count - 1].value.append(ch)
+                } else {
+                    runs.append((.han, ch))
+                }
+            }
+        }
+
+        guard runs.contains(where: { $0.kind == .ascii }) && runs.contains(where: { $0.kind == .han }) else {
+            return ""
+        }
+
+        var parts: [String] = []
+        for run in runs {
+            switch run.kind {
+            case .ascii:
+                parts.append(run.value)
+            case .han:
+                let syls = BuiltinDictionary.appsByChineseName[run.value]?.syllables
+                    ?? transformToSyllables(run.value).primary
+                let inits = syls.compactMap { $0.first.map(String.init) }.joined()
+                parts.append(inits)
+            }
+        }
+        return parts.joined()
     }
 
     private static func transformToSyllables(_ input: String) -> (primary: [String], vVariant: [String]?) {
@@ -161,14 +223,12 @@ public struct PinyinEngine: Sendable {
     }
 
     private static func cfTransformChunk(_ chunk: String) -> (primary: [String], vVariant: [String], hasV: Bool) {
-        // Insert spaces between Latin/Digit runs and Han characters so mixed runs tokenize cleanly.
         let separated = separateScriptBoundaries(chunk)
 
         let mandarin = NSMutableString(string: separated)
         CFStringTransform(mandarin, nil, kCFStringTransformMandarinLatin, false)
         let withTones = mandarin as String
 
-        // Check for ü variants (ǖ, ǘ, ǚ, ǜ, ü) so users typing "lv" for "绿"/"旅" match in addition to "lu".
         let umlautChars: Set<Character> = ["ü", "ǖ", "ǘ", "ǚ", "ǜ", "Ü", "Ǖ", "Ǘ", "Ǚ", "Ǜ"]
         let containsUmlaut = withTones.contains { umlautChars.contains($0) }
 

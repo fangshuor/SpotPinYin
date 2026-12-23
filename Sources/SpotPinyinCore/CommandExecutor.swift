@@ -54,7 +54,27 @@ public struct CommandExecutor: Sendable {
         }
 
         do {
+            // Serialise configuration read-modify-write and its associated sync.
+            let configLock = AdvisoryFileLock(lockFileURL: configStore.locksDirectory.appendingPathComponent("config.lock"))
+            switch command {
+            case .sync(_, _, _, _, false, _), .add(_, _, false, _), .remove(_, _, false, _),
+                 .setExcluded(_, _, false, _), .imeSet(_, _, false, _), .preferSet(_, _, false, _),
+                 .preferClear(_, false, _), .configSet(_, _, false), .configReset(false),
+                 .clean(_, false), .uninstall(_, _, false):
+                try configLock.acquire()
+            default: break
+            }
             var code: Int32 = 0
+            defer {
+                configLock.release()
+                if case .uninstall(_, true, false) = command,
+                   code == 0,
+                   !FileManager.default.fileExists(atPath: configStore.manifestsDirectory.path) {
+                    _ = unlink(configStore.locksDirectory.appendingPathComponent("config.lock").path)
+                    _ = rmdir(configStore.locksDirectory.path)
+                    _ = rmdir(configStore.configDirectory.path)
+                }
+            }
             switch command {
             case .help:
                 emit(Self.helpText())
@@ -179,7 +199,7 @@ public struct CommandExecutor: Sendable {
                 plan.chineseName,
                 "\(plan.proxyBundleName).app",
                 plan.fullPinyin,
-                plan.initials,
+                plan.searchTerms.contains(where: { $0.caseInsensitiveCompare(plan.initials) == .orderedSame }) ? plan.initials : "—",
                 extras.prefix(5).joined(separator: ", ")
             ]
         }
@@ -238,7 +258,7 @@ public struct CommandExecutor: Sendable {
         emitErr: (String) -> Void
     ) throws -> Int32 {
         var config = try configStore.loadConfig()
-        let key = resolveOverrideKey(query: target, config: config)
+        let key = try resolveOverrideKey(query: target, config: config, emit: emit)
 
         var entry = config.appOverrides[key] ?? UserAppOverride()
         entry.excluded = false
@@ -273,7 +293,7 @@ public struct CommandExecutor: Sendable {
         emitErr: (String) -> Void
     ) throws -> Int32 {
         var config = try configStore.loadConfig()
-        let key = resolveOverrideKey(query: target, config: config)
+        let key = try resolveOverrideKey(query: target, config: config, emit: emit)
 
         guard var entry = config.appOverrides[key] else {
             emit("No custom override found for '\(key)'.")
@@ -281,15 +301,15 @@ public struct CommandExecutor: Sendable {
         }
 
         let prefix = dryRun ? "[DRY-RUN] " : ""
-        if aliases.isEmpty {
-            config.appOverrides.removeValue(forKey: key)
-            emit("\(prefix)Removed all custom overrides for '\(key)'.")
-        } else {
-            let lowerSet = Set(aliases.map { $0.lowercased() })
-            entry.extraAliases.removeAll { lowerSet.contains($0.lowercased()) }
-            config.appOverrides[key] = entry
-            emit("\(prefix)Removed alias(es) [\(aliases.joined(separator: ", "))] from '\(key)'.")
+        let requested = Set(aliases.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let removed = entry.extraAliases.filter { aliases.isEmpty || requested.contains($0.lowercased()) }
+        guard !removed.isEmpty else {
+            emit("No matching custom aliases for '\(key)'. Built-in aliases and preferred owners are unchanged.")
+            return 0
         }
+        entry.extraAliases.removeAll { removed.contains($0) }
+        config.appOverrides[key] = entry == UserAppOverride() ? nil : entry
+        emit("\(prefix)Removed alias(es) [\(removed.joined(separator: ", "))] from '\(key)'.")
 
         if !dryRun {
             try configStore.saveConfig(config)
@@ -313,7 +333,7 @@ public struct CommandExecutor: Sendable {
         emitErr: (String) -> Void
     ) throws -> Int32 {
         var config = try configStore.loadConfig()
-        let key = resolveOverrideKey(query: target, config: config)
+        let key = try resolveOverrideKey(query: target, config: config, emit: emit)
 
         var entry = config.appOverrides[key] ?? UserAppOverride()
         entry.excluded = excluded
@@ -374,7 +394,7 @@ public struct CommandExecutor: Sendable {
         var config = try configStore.loadConfig()
         var resolvedKeys: [String] = []
         for target in targets {
-            let key = resolveOverrideKey(query: target, config: config)
+            let key = try resolveOverrideKey(query: target, config: config, emit: emit)
             var entry = config.appOverrides[key] ?? UserAppOverride()
             if enabled {
                 entry.excluded = false
@@ -431,7 +451,7 @@ public struct CommandExecutor: Sendable {
             throw CLIParseError.missingArguments(usage: "spotpinyin prefer <alias> <app>")
         }
         var config = try configStore.loadConfig()
-        let ownerKey = resolveOverrideKey(query: target, config: config)
+        let ownerKey = try resolveOverrideKey(query: target, config: config, emit: emit)
         config.preferredAliasOwners[cleanAlias] = ownerKey
 
         let prefix = dryRun ? "[DRY-RUN] " : ""
@@ -581,7 +601,7 @@ public struct CommandExecutor: Sendable {
 
         let headers = ["Proxy App", "Chinese Name", "Keywords", "Target Path"]
         let rows = records.map { r in
-            let displayKeywords = r.alternateNames.filter { !$0.contains(ChineseIMESegmenter.sixPerEmSpace) }
+            let displayKeywords = r.alternateNames.filter { !$0.contains(where: \.isWhitespace) }
             return [
                 "\(r.proxyBundleName).app",
                 r.chineseName,
@@ -702,7 +722,7 @@ public struct CommandExecutor: Sendable {
                 emit("  - \(path)")
             }
             if let purgePath = summary.purgedConfigDirectory {
-                emit("[DRY-RUN] Would purge configuration directory \(purgePath).")
+                emit("[DRY-RUN] Would purge settings file \(purgePath).")
             } else {
                 emit("[DRY-RUN] User configuration at \(configStore.configFileURL.path) would be preserved.")
             }
@@ -721,7 +741,7 @@ public struct CommandExecutor: Sendable {
             return 1
         }
         if let purgePath = summary.purgedConfigDirectory {
-            emit("Purged configuration directory \(purgePath).")
+            emit("Purged settings file \(purgePath).")
         } else {
             emit("Original applications were not modified. User config preserved at \(configStore.configFileURL.path) (use `--purge` to remove).")
         }
@@ -781,13 +801,27 @@ public struct CommandExecutor: Sendable {
         for removed in summary.removedPaths {
             emit("  - \(removed)")
         }
+        if !summary.hasFailures {
+            if summary.dryRun {
+                emit("Preview only. No changes saved.")
+            } else if let sample = (summary.created + summary.updated + summary.unchanged)
+                .first(where: { !$0.app.isSystemApp && !$0.isEnglishIMEBridgeOnly }) ?? summary.unchanged.first ?? summary.created.first ?? summary.updated.first {
+                let term = sample.searchTerms.first { $0.lowercased() == sample.initials.lowercased() } ?? sample.proxyBundleName
+                emit("After indexing, press ⌘ Space and type '\(term)' for \(sample.chineseName). Check with `spotpinyin doctor --verify-all`.")
+            } else {
+                emit("No shortcuts selected. Check `spotpinyin config show` or add one with `spotpinyin add <app> <alias>`.")
+            }
+        }
         for failure in summary.failed {
             emitErr("  ! [\(failure.operation)] \(failure.path): \(failure.reason)")
         }
     }
 
-    private func resolveOverrideKey(query: String, config: UserConfig) -> String {
+    private func resolveOverrideKey(query: String, config: UserConfig, emit: (String) -> Void) throws -> String {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw CLIParseError.missingArguments(usage: "Provide an app name or bundle identifier.")
+        }
         if let existingKey = config.appOverrides.keys.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
             return existingKey
         }
@@ -798,9 +832,21 @@ public struct CommandExecutor: Sendable {
             excludedOutputDirectory: outDir,
             extraDirectories: config.additionalScanDirectories
         )
-        if let matched = apps.first(where: { SyncEngine.appMatchesIdentifierOrName($0, query: trimmed) }) {
+        let matches = apps.filter { SyncEngine.appMatchesIdentifierOrName($0, query: trimmed) }
+        if let exact = matches.first(where: { $0.bundleIdentifier.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            return exact.bundleIdentifier
+        }
+        if matches.count > 1 {
+            throw CLIParseError.invalidOptionValue(option: "app", value: trimmed,
+                expected: "one bundle identifier: " + matches.map(\.bundleIdentifier).sorted().joined(separator: ", "))
+        }
+        if let matched = matches.first {
+            if !config.includeSystemApps && matched.bundleURL.path.hasPrefix("/System/") {
+                emit("Note: system apps are excluded. Enable with `spotpinyin config set system-apps true` and sync.")
+            }
             return matched.bundleIdentifier
         }
+        emit("Note: no installed app matches '\(trimmed)'. This rule stays inactive until a matching app is found. Check the spelling or use its bundle identifier.")
         return trimmed
     }
 
@@ -816,6 +862,11 @@ public struct CommandExecutor: Sendable {
         """
         spotpinyin \(version) — Search Chinese apps in Spotlight without switching your keyboard.
         No background processes. No extra permissions. Just Spotlight.
+
+        QUICK START:
+          spotpinyin sync --dry-run     Preview the changes, including removals
+          spotpinyin sync               Apply saved settings, then try ⌘ Space
+          spotpinyin doctor --verify-all
 
         USAGE:
           spotpinyin <command> [options]
@@ -851,7 +902,7 @@ public struct CommandExecutor: Sendable {
           --force                            Rebuild managed proxy bundles even if fingerprint is unchanged
           --verify <query>                   (doctor) Run a live Spotlight query check for <query>
           --verify-all                       (doctor) Verify Pinyin, Initials, IME (U+2006) & Signature for every proxy
-          --purge                            (uninstall) Also delete ~/.config/spotpinyin
+          --purge                            (uninstall) Also delete shared config.json
           --json                             Structured JSON output (scan, list, config show, ime list, prefer --list)
         """
     }

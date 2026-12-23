@@ -40,7 +40,27 @@ public enum DictionaryValidator {
             }
         }
 
-        // 2. Validate extraAliasesByBundleID
+        // 2. Validate fallbackChineseNameByBundleID
+        var seenFallbackIDs = Set<String>()
+        for (bundleID, chineseName) in BuiltinDictionary.fallbackChineseNameByBundleID {
+            if bundleID.trimmingCharacters(in: .whitespacesAndNewlines) != bundleID || bundleID.isEmpty {
+                issues.append("Fallback Bundle ID '\(bundleID)' is empty or has surrounding whitespace.")
+            }
+            if !seenFallbackIDs.insert(bundleID.lowercased()).inserted {
+                issues.append("Fallback Bundle ID '\(bundleID)' has case-insensitive duplicate.")
+            }
+            if chineseName.trimmingCharacters(in: .whitespacesAndNewlines) != chineseName || chineseName.isEmpty {
+                issues.append("Fallback Chinese name for '\(bundleID)' is empty or has surrounding whitespace.")
+            }
+            if containsControlOrInvisibleCharacters(bundleID) || containsControlOrInvisibleCharacters(chineseName) {
+                issues.append("Fallback entry '\(bundleID)' -> '\(chineseName)' contains control characters.")
+            }
+            if !StringHelpers.containsChinese(chineseName) {
+                issues.append("Fallback Chinese name '\(chineseName)' for '\(bundleID)' must contain Chinese characters.")
+            }
+        }
+
+        // 3. Validate extraAliasesByBundleID
         for (bundleID, aliases) in BuiltinDictionary.extraAliasesByBundleID {
             if bundleID.trimmingCharacters(in: .whitespacesAndNewlines) != bundleID || bundleID.isEmpty {
                 issues.append("Bundle ID '\(bundleID)' is empty or has surrounding whitespace.")

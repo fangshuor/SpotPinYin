@@ -51,11 +51,19 @@ public struct PinyinEngine: Sendable {
             }
         } else if let entry = dictEntry {
             syllables = entry.syllables
+            let uAlt = Self.replaceVWithU(entry.syllables)
+            if uAlt != entry.syllables {
+                vVariantAliases.append(uAlt.joined())
+            }
         } else {
             let transformed = Self.transformToSyllables(simplified)
             syllables = transformed.primary
             if let vAlt = transformed.vVariant, vAlt != transformed.primary {
                 vVariantAliases.append(vAlt.joined())
+            }
+            let uAlt = Self.replaceVWithU(transformed.primary)
+            if uAlt != transformed.primary {
+                vVariantAliases.append(uAlt.joined())
             }
         }
 
@@ -279,6 +287,18 @@ public struct PinyinEngine: Sendable {
             }
         }
         return String(scalars)
+    }
+
+    private static func replaceVWithU(_ syllables: [String]) -> [String] {
+        syllables.map { syl in
+            switch syl {
+            case "lv": return "lu"
+            case "nv": return "nu"
+            case "lve": return "lue"
+            case "nve": return "nue"
+            default: return syl
+            }
+        }
     }
 
     public static func deduplicatePreservingOrder(_ items: [String]) -> [String] {

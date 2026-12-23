@@ -72,26 +72,32 @@ public struct UninstallSummary: Equatable, Sendable {
 }
 
 public struct SyncEngine: Sendable {
-    public static let generatorSchemaVersion = "v3-safe-ime"
+    public static let generatorSchemaVersion = "v4-launcher-resolution"
 
     public let scanner: AppScanner
     public let pinyinEngine: PinyinEngine
     public let proxyGenerator: ProxyGenerator
     public let configStore: ConfigStore
     public let lockTimeoutSeconds: TimeInterval
+    public let useCoreSpotlightBackend: Bool
+    public let coreSpotlightIndexer: any CoreSpotlightIndexing
 
     public init(
         scanner: AppScanner = AppScanner(),
         pinyinEngine: PinyinEngine = PinyinEngine(),
         proxyGenerator: ProxyGenerator = ProxyGenerator(),
         configStore: ConfigStore = ConfigStore(),
-        lockTimeoutSeconds: TimeInterval = 2.0
+        lockTimeoutSeconds: TimeInterval = 2.0,
+        useCoreSpotlightBackend: Bool = RuntimeEnvironment.isAppSandboxed,
+        coreSpotlightIndexer: any CoreSpotlightIndexing = SystemCoreSpotlightIndexer()
     ) {
         self.scanner = scanner
         self.pinyinEngine = pinyinEngine
         self.proxyGenerator = proxyGenerator
         self.configStore = configStore
         self.lockTimeoutSeconds = lockTimeoutSeconds
+        self.useCoreSpotlightBackend = useCoreSpotlightBackend
+        self.coreSpotlightIndexer = coreSpotlightIndexer
     }
 
     public static func lookupOverride(for app: DiscoveredApp, in config: UserConfig) -> UserAppOverride? {
@@ -111,9 +117,11 @@ public struct SyncEngine: Sendable {
         let normalized = query
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-            .replacingOccurrences(of: ".app", with: "")
         guard !normalized.isEmpty else { return false }
-        return appMatchingTokens(for: app).contains(normalized)
+        let tokens = appMatchingTokens(for: app)
+        // Preserve identifiers such as com.apple.iBooksX and identifiers ending in .app.
+        return tokens.contains(normalized)
+            || (normalized.hasSuffix(".app") && tokens.contains(String(normalized.dropLast(4))))
     }
 
     private static func appMatchingTokens(for app: DiscoveredApp) -> Set<String> {
@@ -145,10 +153,9 @@ public struct SyncEngine: Sendable {
         for (rawAlias, ownerQuery) in config.preferredAliasOwners {
             let aliasLower = rawAlias.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !aliasLower.isEmpty else { continue }
-            if let matchedApp = apps.first(where: { Self.appMatchesIdentifierOrName($0, query: ownerQuery) }) {
+            if let matchedApp = apps.first(where: { Self.appMatchesIdentifierOrName($0, query: ownerQuery) }),
+               Self.lookupOverride(for: matchedApp, in: config)?.excluded != true {
                 resolvedPreferredBundleIDByAlias[aliasLower] = matchedApp.bundleIdentifier
-            } else {
-                resolvedPreferredBundleIDByAlias[aliasLower] = ownerQuery
             }
         }
 
@@ -158,7 +165,11 @@ public struct SyncEngine: Sendable {
                 continue
             }
 
-            let userAliases = override?.extraAliases ?? []
+            var userAliases = override?.extraAliases ?? []
+            for alias in resolvedPreferredBundleIDByAlias.keys.sorted()
+            where resolvedPreferredBundleIDByAlias[alias] == app.bundleIdentifier && !userAliases.contains(alias) {
+                userAliases.append(alias)
+            }
             let chineseFromUserAlias = userAliases.first(where: { StringHelpers.containsChinese($0) })
             let chineseName = override?.customChineseName
                 ?? app.effectiveChineseName
@@ -289,7 +300,7 @@ public struct SyncEngine: Sendable {
                 }
                 // Respect `spotpinyin prefer <alias> <owner>` reservation:
                 // Never strip an app's own full Pinyin unless user explicitly preferred another app for that exact alias.
-                if let preferredOwnerBID = resolvedPreferredBundleIDByAlias[lower],
+                if let preferredOwnerBID = resolvedPreferredBundleIDByAlias[lower] ?? resolvedPreferredBundleIDByAlias[lower.filter { !$0.isWhitespace }],
                    preferredOwnerBID.caseInsensitiveCompare(app.bundleIdentifier) != .orderedSame {
                     continue
                 }
@@ -372,9 +383,121 @@ public struct SyncEngine: Sendable {
         try ConfigStore.validateSafeOutputDirectory(outputDirectory)
         let lockURL = configStore.lockFileURL(for: outputDirectory)
 
-        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds) {
-            try applyPlansLocked(plans, outputDirectory: outputDirectory, dryRun: dryRun, force: force)
+        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds, dryRun: dryRun) {
+            if useCoreSpotlightBackend {
+                return try applyCoreSpotlightPlansLocked(plans, outputDirectory: outputDirectory, dryRun: dryRun, force: force)
+            }
+            return try applyPlansLocked(plans, outputDirectory: outputDirectory, dryRun: dryRun, force: force)
         }
+    }
+
+    private func applyCoreSpotlightPlansLocked(
+        _ plans: [AppAliasPlan],
+        outputDirectory: URL,
+        dryRun: Bool,
+        force: Bool
+    ) throws -> SyncSummary {
+        var manifest = try configStore.loadManifest(outputDirectory: outputDirectory)
+        let duplicateDisplayNames = plans
+            .filter { $0.proxyBundleName.caseInsensitiveCompare($0.app.spotlightDisplayName) == .orderedSame }
+            .map { $0.proxyBundleName }
+
+        var plannedByBundleID: [String: AppAliasPlan] = [:]
+        var names = Set<String>()
+        for plan in plans {
+            guard plannedByBundleID[plan.app.bundleIdentifier] == nil,
+                  names.insert(plan.proxyBundleName.lowercased()).inserted,
+                  !plan.proxyBundleName.contains("/") else {
+                throw ConfigStoreError.unsafeOutputDirectory(path: outputDirectory.path, reason: "Duplicate or invalid application plan.")
+            }
+            plannedByBundleID[plan.app.bundleIdentifier] = plan
+        }
+
+        var created: [AppAliasPlan] = []
+        var updated: [AppAliasPlan] = []
+        var unchanged: [AppAliasPlan] = []
+        var failed: [OperationFailure] = []
+        var itemsToIndex: [AppAliasPlan] = []
+
+        for plan in plans {
+            let virtualPath = outputDirectory.appendingPathComponent("\(plan.proxyBundleName).app", isDirectory: true).standardizedFileURL.path
+            if let record = manifest.proxies[plan.app.bundleIdentifier],
+               !force,
+               record.fingerprint == plan.fingerprint,
+               record.proxyBundlePath == virtualPath {
+                unchanged.append(plan)
+            } else {
+                if manifest.proxies[plan.app.bundleIdentifier] == nil {
+                    created.append(plan)
+                } else {
+                    updated.append(plan)
+                }
+                itemsToIndex.append(plan)
+            }
+        }
+
+        var obsoleteBIDs: [String] = []
+        var obsoleteUIDs: [String] = []
+        var removedPaths: [String] = []
+        for (targetBID, record) in manifest.proxies where plannedByBundleID[targetBID] == nil {
+            obsoleteBIDs.append(targetBID)
+            obsoleteUIDs.append(CoreSpotlightSyncService.encodeUniqueIdentifier(
+                bundleIdentifier: record.targetBundleIdentifier,
+                targetPath: record.targetPath
+            ))
+            removedPaths.append(record.proxyBundlePath)
+        }
+
+        if !dryRun {
+            do {
+                if !itemsToIndex.isEmpty {
+                    let csItems = itemsToIndex.map { CoreSpotlightSyncService.buildSearchableItem(for: $0) }
+                    try coreSpotlightIndexer.indexItems(csItems)
+                }
+                if !obsoleteUIDs.isEmpty {
+                    try coreSpotlightIndexer.deleteItems(identifiers: obsoleteUIDs)
+                }
+                for plan in itemsToIndex {
+                    let virtualPath = outputDirectory.appendingPathComponent("\(plan.proxyBundleName).app", isDirectory: true).standardizedFileURL.path
+                    manifest.proxies[plan.app.bundleIdentifier] = ManagedProxyRecord(
+                        targetBundleIdentifier: plan.app.bundleIdentifier,
+                        targetPath: plan.app.bundleURL.path,
+                        chineseName: plan.chineseName,
+                        proxyBundleName: plan.proxyBundleName,
+                        proxyBundlePath: virtualPath,
+                        proxyBundleIdentifier: plan.proxyBundleIdentifier,
+                        fullPinyin: plan.fullPinyin,
+                        initials: plan.initials,
+                        alternateNames: plan.alternateNames,
+                        fingerprint: plan.fingerprint,
+                        updatedAt: Date()
+                    )
+                }
+                for bid in obsoleteBIDs {
+                    manifest.proxies.removeValue(forKey: bid)
+                }
+                manifest.outputDirectory = outputDirectory.standardizedFileURL.path
+                manifest.updatedAt = Date()
+                try configStore.saveManifest(manifest, for: outputDirectory)
+            } catch {
+                failed.append(OperationFailure(
+                    path: outputDirectory.path,
+                    operation: "corespotlight-index",
+                    reason: error.localizedDescription
+                ))
+            }
+        }
+
+        return SyncSummary(
+            totalPlanned: plans.count,
+            created: failed.isEmpty ? created : [],
+            updated: failed.isEmpty ? updated : [],
+            unchanged: unchanged,
+            removedPaths: failed.isEmpty ? removedPaths.sorted() : [],
+            failed: failed,
+            duplicateDisplayNames: duplicateDisplayNames.sorted(),
+            dryRun: dryRun
+        )
     }
 
     private func applyPlansLocked(
@@ -401,7 +524,16 @@ public struct SyncEngine: Sendable {
         var failed: [OperationFailure] = []
         var pendingBuilds: [(plan: AppAliasPlan, bundleURL: URL, isNew: Bool, allowRebind: Bool)] = []
 
-        let plannedByBundleID = Dictionary(uniqueKeysWithValues: plans.map { ($0.app.bundleIdentifier, $0) })
+        var plannedByBundleID: [String: AppAliasPlan] = [:]
+        var names = Set<String>()
+        for plan in plans {
+            guard plannedByBundleID[plan.app.bundleIdentifier] == nil,
+                  names.insert(plan.proxyBundleName.lowercased()).inserted,
+                  !plan.proxyBundleName.contains("/") else {
+                throw ConfigStoreError.unsafeOutputDirectory(path: outputDirectory.path, reason: "Duplicate or invalid application plan.")
+            }
+            plannedByBundleID[plan.app.bundleIdentifier] = plan
+        }
 
         for plan in plans {
             let bundleURL = outputDirectory.appendingPathComponent("\(plan.proxyBundleName).app", isDirectory: true).standardizedFileURL
@@ -444,6 +576,9 @@ public struct SyncEngine: Sendable {
 
             if !force,
                existsOnDisk,
+               !ProxyGenerator.isSymbolicLink(at: bundleURL.appendingPathComponent("Contents/MacOS/SpotPinyinLauncher")),
+               fm.isExecutableFile(atPath: bundleURL.appendingPathComponent("Contents/MacOS/SpotPinyinLauncher").path),
+               ProxyGenerator.matchesPlan(at: bundleURL, plan: plan),
                let record = existingRecord,
                record.fingerprint == plan.fingerprint,
                URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL.path == bundleURL.path {
@@ -532,6 +667,16 @@ public struct SyncEngine: Sendable {
             try configStore.saveManifest(manifest, for: outputDirectory)
         }
 
+        // A failed rename leaves the old path outside the new plan. Keep it for retry.
+        if !failed.isEmpty {
+            if !dryRun && (!created.isEmpty || !updated.isEmpty) {
+                ProxyGenerator.triggerSpotlightImport(directory: outputDirectory)
+            }
+            return SyncSummary(totalPlanned: plans.count, created: created, updated: updated,
+                               unchanged: unchanged, removedPaths: [], failed: failed,
+                               duplicateDisplayNames: duplicateDisplayNames.sorted(), dryRun: dryRun)
+        }
+
         // 6. Clean expired/obsolete SpotPinyin-managed proxies LAST
         let activePlannedBundlePathsLower = Set(plans.map {
             outputDirectory.appendingPathComponent("\($0.proxyBundleName).app", isDirectory: true).standardizedFileURL.path.lowercased()
@@ -543,11 +688,18 @@ public struct SyncEngine: Sendable {
         // 6a. Proxies in manifest whose target is no longer planned
         for (targetBID, record) in manifest.proxies {
             if plannedByBundleID[targetBID] == nil {
-                candidateRemovals.append((targetBID, URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL))
+                let obsolete = URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL
+                if activePlannedBundlePathsLower.contains(obsolete.path.lowercased()) {
+                    // A replacement target now owns the same name.
+                    manifest.proxies.removeValue(forKey: targetBID)
+                } else {
+                    candidateRemovals.append((targetBID, obsolete))
+                }
             } else if dryRun, let newPlan = plannedByBundleID[targetBID] {
                 let newURL = outputDirectory.appendingPathComponent("\(newPlan.proxyBundleName).app", isDirectory: true).standardizedFileURL
                 let oldURL = URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL
-                if newURL.path.lowercased() != oldURL.path.lowercased() {
+                if newURL.path.lowercased() != oldURL.path.lowercased(),
+                   !activePlannedBundlePathsLower.contains(oldURL.path.lowercased()) {
                     candidateRemovals.append((nil, oldURL))
                 }
             }
@@ -613,8 +765,11 @@ public struct SyncEngine: Sendable {
             }
         }
 
-        // 7. Save final manifest state and trigger Spotlight import
+        // 7. Save final manifest state, unregister deleted proxies, and trigger Spotlight import
         if !dryRun {
+            if !removedPaths.isEmpty {
+                ProxyGenerator.unregisterFromLaunchServices(paths: removedPaths)
+            }
             manifest.outputDirectory = outputDirectory.standardizedFileURL.path
             manifest.updatedAt = Date()
             try configStore.saveManifest(manifest, for: outputDirectory)
@@ -645,7 +800,7 @@ public struct SyncEngine: Sendable {
         try ConfigStore.validateSafeOutputDirectory(outputDir)
         let lockURL = configStore.lockFileURL(for: outputDir)
 
-        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds) {
+        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds, dryRun: dryRun) {
             let fm = FileManager.default
             let canonicalOutDir = ConfigStore.canonicalDirectoryPath(outputDir)
             var manifest = try configStore.loadManifest(outputDirectory: outputDir)
@@ -717,6 +872,9 @@ public struct SyncEngine: Sendable {
             }
 
             if !dryRun {
+                if !removed.isEmpty {
+                    ProxyGenerator.unregisterFromLaunchServices(paths: removed)
+                }
                 manifest.updatedAt = Date()
                 try configStore.saveManifest(manifest, for: outputDir)
             }
@@ -736,10 +894,39 @@ public struct SyncEngine: Sendable {
         try ConfigStore.validateSafeOutputDirectory(outputDir)
         let lockURL = configStore.lockFileURL(for: outputDir)
 
-        return try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds) {
+        let summary = try AdvisoryFileLock.withLock(at: lockURL, timeoutSeconds: lockTimeoutSeconds, dryRun: dryRun) {
             let fm = FileManager.default
             let canonicalOutDir = ConfigStore.canonicalDirectoryPath(outputDir)
             let manifest = try configStore.loadManifest(outputDirectory: outputDir)
+
+            if useCoreSpotlightBackend {
+                let removed = manifest.proxies.values.map(\.proxyBundlePath).sorted()
+                var failed: [OperationFailure] = []
+                let purgedConfigPath = purgeConfig ? configStore.configFileURL.path : nil
+                if !dryRun {
+                    do {
+                        try coreSpotlightIndexer.deleteDomain(CoreSpotlightSyncService.domainIdentifier)
+                        try configStore.deleteManifest(for: outputDir)
+                        if purgeConfig && fm.fileExists(atPath: configStore.configFileURL.path) {
+                            let path = configStore.configFileURL.path
+                            guard unlink(path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                        }
+                    } catch {
+                        failed.append(OperationFailure(
+                            path: outputDir.path,
+                            operation: "corespotlight-uninstall",
+                            reason: error.localizedDescription
+                        ))
+                    }
+                }
+                return UninstallSummary(
+                    removedPaths: failed.isEmpty ? removed : [],
+                    removedOutputDirectory: false,
+                    purgedConfigDirectory: purgedConfigPath,
+                    failed: failed,
+                    dryRun: dryRun
+                )
+            }
 
             var candidates: [URL] = []
             for (_, record) in manifest.proxies {
@@ -783,42 +970,23 @@ public struct SyncEngine: Sendable {
                 }
             }
 
-            var removedOutDir = false
-            if !dryRun, failed.isEmpty, let remaining = try? fm.contentsOfDirectory(atPath: outputDir.path) {
-                let nonTrivial = remaining.filter { $0 != ".DS_Store" }
-                if nonTrivial.isEmpty {
-                    do {
-                        try fm.removeItem(at: outputDir)
-                        removedOutDir = true
-                    } catch {
-                        // Non-fatal if directory itself couldn't be removed
-                    }
-                }
+            if !dryRun && !removed.isEmpty {
+                ProxyGenerator.unregisterFromLaunchServices(paths: removed)
             }
 
-            var purgedConfigPath: String? = nil
-            if purgeConfig {
-                purgedConfigPath = configStore.configDirectory.path
-                if !dryRun && failed.isEmpty && fm.fileExists(atPath: configStore.configDirectory.path) {
-                    do {
-                        try fm.removeItem(at: configStore.configDirectory)
-                    } catch {
-                        failed.append(OperationFailure(
-                            path: configStore.configDirectory.path,
-                            operation: "purge-config",
-                            reason: error.localizedDescription
-                        ))
-                    }
-                }
-            } else if !dryRun && failed.isEmpty {
+            // Only remove an empty directory that held managed apps. Never recurse into a user folder.
+            let removedOutDir = !dryRun && failed.isEmpty && !removed.isEmpty && rmdir(outputDir.path) == 0
+            let purgedConfigPath = purgeConfig ? configStore.configFileURL.path : nil
+            if !dryRun && failed.isEmpty {
                 do {
                     try configStore.deleteManifest(for: outputDir)
+                    if purgeConfig && fm.fileExists(atPath: configStore.configFileURL.path) {
+                        let path = configStore.configFileURL.path
+                        guard unlink(path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                    }
                 } catch {
-                    failed.append(OperationFailure(
-                        path: configStore.manifestFileURL(for: outputDir).path,
-                        operation: "delete-manifest",
-                        reason: error.localizedDescription
-                    ))
+                    failed.append(OperationFailure(path: configStore.configDirectory.path,
+                                                   operation: "remove-state", reason: error.localizedDescription))
                 }
             }
 
@@ -830,5 +998,18 @@ public struct SyncEngine: Sendable {
                 dryRun: dryRun
             )
         }
+
+        // Best-effort non-recursive cleanup of empty internal state folders after lock release during --purge.
+        // Never touches other directories' manifests or user files (uses rmdir only when empty).
+        if purgeConfig && !dryRun && !summary.hasFailures {
+            _ = rmdir(configStore.manifestsDirectory.path)
+            if !FileManager.default.fileExists(atPath: configStore.manifestsDirectory.path) {
+                _ = unlink(lockURL.path)
+                _ = rmdir(configStore.locksDirectory.path)
+                _ = rmdir(configStore.configDirectory.path)
+            }
+        }
+
+        return summary
     }
 }

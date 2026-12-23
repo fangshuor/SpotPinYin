@@ -61,11 +61,22 @@ enum SpotPinyinLauncherApp {
             }
         }
 
-        if let expected = expectedBundleID,
-           !expected.isEmpty,
-           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: expected),
-           fm.fileExists(atPath: url.path) {
+        guard let expected = expectedBundleID, !expected.isEmpty else { return nil }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: expected),
+           readBundleIdentifier(ofAppAt: url)?.caseInsensitiveCompare(expected) == .orderedSame {
             return url
+        }
+
+        // LaunchServices may be unavailable or still refreshing after an app moves.
+        for folder in ["/System/Applications", "/System/Applications/Utilities",
+                       "/Applications", fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path] {
+            let root = URL(fileURLWithPath: folder, isDirectory: true)
+            guard let apps = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil,
+                                                        options: .skipsHiddenFiles) else { continue }
+            if let match = apps.first(where: {
+                $0.pathExtension.lowercased() == "app" &&
+                readBundleIdentifier(ofAppAt: $0)?.caseInsensitiveCompare(expected) == .orderedSame
+            }) { return match }
         }
 
         return nil
@@ -110,7 +121,7 @@ enum SpotPinyinLauncherApp {
                 explicitPlist = args[idx + 1]
                 idx += 1
             case "--timeout":
-                guard idx + 1 < args.count, let val = Double(args[idx + 1]), val > 0 else {
+                guard idx + 1 < args.count, let val = Double(args[idx + 1]), val.isFinite, val > 0 else {
                     fputs("SpotPinyinLauncher: Invalid --timeout\n", stderr)
                     exit(SpotPinyinLauncherExitCode.invalidArguments)
                 }

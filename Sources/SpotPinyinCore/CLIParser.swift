@@ -394,14 +394,20 @@ public enum CLIParser {
                     guard !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                         throw CLIParseError.missingOptionValue(option: key)
                     }
+                    guard values[key] == nil else {
+                        throw CLIParseError.conflictingOptions(key, key)
+                    }
                     values[key] = val
                 } else if allowedValueOptions.contains(arg) {
                     guard i + 1 < args.count else {
                         throw CLIParseError.missingOptionValue(option: arg)
                     }
                     let next = args[i + 1]
-                    if next.hasPrefix("-") {
+                    if next.hasPrefix("-") || next.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         throw CLIParseError.missingOptionValue(option: arg)
+                    }
+                    guard values[arg] == nil else {
+                        throw CLIParseError.conflictingOptions(arg, arg)
                     }
                     values[arg] = next
                     i += 1

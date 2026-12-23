@@ -16,12 +16,5 @@ jobs:
       - name: Swift Version
         run: swift --version
 
-      - name: Build Debug & Run Tests
-        run: swift test --parallel
-
-      - name: Build Universal Release Binaries (arm64 + x86_64)
-        run: |
-          swift build -c release --arch arm64 --arch x86_64
-          BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
-          file "$BIN_DIR/spotpinyin"
-          file "$BIN_DIR/SpotPinyinLauncher"
+      - name: Test and verify the extracted universal package
+        run: scripts/package-release.sh

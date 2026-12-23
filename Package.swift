@@ -7,6 +7,7 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
+        .executable(name: "SpotPinyinManager", targets: ["SpotPinyinManager"]),
         .library(name: "SpotPinyinCore", targets: ["SpotPinyinCore"]),
         .executable(name: "spotpinyin", targets: ["spotpinyin"]),
         .executable(name: "SpotPinyinLauncher", targets: ["SpotPinyinLauncher"])
@@ -18,6 +19,7 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreServices"),
+                .linkedFramework("CoreSpotlight"),
                 .linkedFramework("Foundation"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers")
@@ -35,6 +37,7 @@ let package = Package(
             name: "spotpinyin",
             dependencies: ["SpotPinyinCore"]
         ),
+        .executableTarget(name: "SpotPinyinManager", dependencies: ["SpotPinyinCore"]),
         .testTarget(
             name: "SpotPinyinTests",
             dependencies: ["SpotPinyinCore", "SpotPinyinLauncher"]

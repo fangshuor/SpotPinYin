@@ -216,4 +216,57 @@ final class ScannerAndLocalizationTests: XCTestCase {
         let scanned = AppScanner().scan(directories: [dir1, dir2])
         XCTAssertEqual(scanned.count, 1)
     }
+
+    func testScannerAcceptsExplicitAppBundlePathsAndMainstreamChineseBundleIDFallbacks() throws {
+        let safariLike = try TestHelpers.createDummyApp(
+            in: tempRoot,
+            bundleFileName: "Safari.app",
+            bundleID: "com.apple.Safari",
+            bundleName: "Safari",
+            zhStringsName: "Safari浏览器"
+        )
+        let wps = try TestHelpers.createDummyApp(
+            in: tempRoot,
+            bundleFileName: "WPS Office.app",
+            bundleID: "com.kingsoft.wpsoffice.mac",
+            bundleName: "WPS Office"
+        )
+        let qq = try TestHelpers.createDummyApp(
+            in: tempRoot,
+            bundleFileName: "QQ.app",
+            bundleID: "com.tencent.qq",
+            bundleName: "QQ"
+        )
+        let dingtalk = try TestHelpers.createDummyApp(
+            in: tempRoot,
+            bundleFileName: "DingTalk.app",
+            bundleID: "com.alibaba.DingTalkMac",
+            bundleName: "DingTalk"
+        )
+        let cursor = try TestHelpers.createDummyApp(
+            in: tempRoot,
+            bundleFileName: "Cursor.app",
+            bundleID: "com.todesktop.cursor",
+            bundleName: "Cursor"
+        )
+
+        // Direct .app root path scanning (used for Cryptex Safari.app & CoreServices Finder.app)
+        let directOnly = AppScanner().scan(directories: [safariLike])
+        XCTAssertEqual(directOnly.map(\.bundleIdentifier), ["com.apple.Safari"])
+        XCTAssertEqual(directOnly.first?.effectiveChineseName, "Safari浏览器")
+
+        let all = AppScanner().scan(directories: [safariLike, wps, qq, dingtalk, cursor])
+        let plans = SyncEngine().buildPlans(apps: all, config: UserConfig())
+        let byID = Dictionary(uniqueKeysWithValues: plans.map { ($0.app.bundleIdentifier, $0) })
+
+        XCTAssertEqual(byID["com.apple.Safari"]?.chineseName, "Safari浏览器")
+        XCTAssertTrue(byID["com.apple.Safari"]?.alternateNames.contains("llq") == true)
+        XCTAssertEqual(byID["com.kingsoft.wpsoffice.mac"]?.chineseName, "金山WPS")
+        XCTAssertTrue(byID["com.kingsoft.wpsoffice.mac"]?.alternateNames.contains("wps") == true)
+        XCTAssertEqual(byID["com.tencent.qq"]?.chineseName, "腾讯QQ")
+        XCTAssertTrue(byID["com.tencent.qq"]?.alternateNames.contains("txqq") == true)
+        XCTAssertTrue(byID["com.tencent.qq"]?.alternateNames.contains("q\u{2006}q") == true)
+        XCTAssertEqual(byID["com.alibaba.DingTalkMac"]?.chineseName, "钉钉")
+        XCTAssertNil(byID["com.todesktop.cursor"], "Pure global English apps must remain opt-in")
+    }
 }

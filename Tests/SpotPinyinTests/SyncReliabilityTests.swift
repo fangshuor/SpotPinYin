@@ -307,6 +307,11 @@ final class SyncReliabilityTests: XCTestCase {
         let tipsPlan = try XCTUnwrap(resolvedPlans.first { $0.app.bundleIdentifier == "com.apple.tips" })
         XCTAssertTrue(booksPlan.alternateNames.contains("ts"))
         XCTAssertFalse(tipsPlan.alternateNames.contains("ts"))
+        XCTAssertFalse(tipsPlan.alternateNames.contains("t s"))
+        preferredConfig.preferredAliasOwners["ts"] = "com.apple.iBooksX"
+        XCTAssertEqual(engine.buildPlans(apps: apps, config: preferredConfig), resolvedPlans)
+        preferredConfig.preferredAliasOwners["ts"] = "missing-app"
+        XCTAssertTrue(engine.buildPlans(apps: apps, config: preferredConfig).allSatisfy { $0.alternateNames.contains("ts") })
         // Tips still keeps its full pinyin "tishi"!
         XCTAssertTrue(tipsPlan.alternateNames.contains("tishi"))
     }
@@ -364,5 +369,97 @@ final class SyncReliabilityTests: XCTestCase {
         XCTAssertEqual(plans.count, 1)
         XCTAssertEqual(plans[0].proxyBundleName, "剪映")
         XCTAssertTrue(plans[0].alternateNames.contains("jianying"))
+    }
+}
+
+extension SyncReliabilityTests {
+    private var isolatedStore: ConfigStore { ConfigStore(configDirectory: cfgDir, defaultOutputDirectory: outDirA) }
+
+    private func makePlans(id: String = "test.first", style: ProxyNamingStyle = .auto) throws -> [AppAliasPlan] {
+        let url = try TestHelpers.createDummyApp(in: appsDir, bundleFileName: id + ".app",
+                                                 bundleID: id, bundleName: "Sample", zhLoctableName: "抖音")
+        let app = try XCTUnwrap(AppScanner().inspectAppBundle(at: url))
+        return SyncEngine().buildPlans(apps: [app], config: UserConfig(), namingStyleOverride: style)
+    }
+
+    private var isolatedEngine: SyncEngine {
+        SyncEngine(proxyGenerator: ProxyGenerator(explicitLauncherURL: mockLauncher), configStore: isolatedStore)
+    }
+
+    func testPreviewCreatesNeitherLockNorState() throws {
+        _ = try isolatedEngine.applyPlans(try makePlans(), outputDirectory: outDirA, dryRun: true)
+        _ = try isolatedEngine.cleanOrphans(config: UserConfig(), dryRun: true)
+        _ = try isolatedEngine.uninstall(config: UserConfig(), purgeConfig: true, dryRun: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cfgDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outDirA.path))
+    }
+
+    func testRenameSigningFailureKeepsOldName() throws {
+        let plans = try makePlans()
+        _ = try isolatedEngine.applyPlans(plans, outputDirectory: outDirA)
+        let renamed = isolatedEngine.buildPlans(apps: plans.map(\.app), config: UserConfig(), namingStyleOverride: .pinyin)
+        XCTAssertNotEqual(plans.first?.proxyBundleName, renamed.first?.proxyBundleName)
+        let bad = ProxyGenerator(explicitLauncherURL: mockLauncher, codesignExecutable: "/usr/bin/false")
+        let result = try SyncEngine(proxyGenerator: bad, configStore: isolatedStore).applyPlans(renamed, outputDirectory: outDirA)
+        XCTAssertTrue(result.hasFailures)
+        XCTAssertTrue(result.removedPaths.isEmpty)
+        XCTAssertTrue(ProxyGenerator.isSpotPinyinManagedBundle(at: outDirA.appendingPathComponent("抖音.app")))
+    }
+
+    func testReboundNameSurvivesObsoleteRecordCleanup() throws {
+        _ = try isolatedEngine.applyPlans(try makePlans(), outputDirectory: outDirA)
+        let result = try isolatedEngine.applyPlans(try makePlans(id: "test.second"), outputDirectory: outDirA)
+        XCTAssertFalse(result.hasFailures)
+        XCTAssertEqual(ProxyGenerator.inspectBundle(at: outDirA.appendingPathComponent("抖音.app")).targetBundleIdentifier, "test.second")
+        XCTAssertEqual(Set(try isolatedStore.loadManifest(outputDirectory: outDirA).proxies.keys), ["test.second"])
+    }
+
+    func testMissingLauncherTriggersIncrementalRepair() throws {
+        let plans = try makePlans()
+        _ = try isolatedEngine.applyPlans(plans, outputDirectory: outDirA)
+        let launcher = outDirA.appendingPathComponent("抖音.app/Contents/MacOS/SpotPinyinLauncher")
+        try FileManager.default.removeItem(at: launcher)
+        XCTAssertEqual(try isolatedEngine.applyPlans(plans, outputDirectory: outDirA).updated.count, 1)
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: launcher.path))
+    }
+
+    func testPurgePreservesOtherManifestsAndPersonalFiles() throws {
+        try isolatedStore.saveConfig(UserConfig())
+        let note = cfgDir.appendingPathComponent("notes.txt")
+        try Data("keep".utf8).write(to: note)
+        _ = try isolatedEngine.applyPlans(try makePlans(), outputDirectory: outDirB)
+        _ = try isolatedEngine.uninstall(config: UserConfig(), purgeConfig: true)
+        XCTAssertEqual(try isolatedStore.loadManifest(outputDirectory: outDirB).proxies.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: note.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: isolatedStore.configFileURL.path))
+    }
+
+    func testMismatchedManifestIsRejected() throws {
+        try isolatedStore.saveManifest(SyncManifest(outputDirectory: outDirB.path), for: outDirA)
+        XCTAssertThrowsError(try isolatedStore.loadManifest(outputDirectory: outDirA))
+    }
+
+    func testRejectsAmbiguousOutputAndNestedApp() {
+        XCTAssertThrowsError(try CLIParser.parse(["uninstall", "--output-dir", "  "]))
+        XCTAssertThrowsError(try CLIParser.parse(["sync", "--output-dir=a", "--output-dir", "b"]))
+        XCTAssertThrowsError(try ConfigStore.validateSafeOutputDirectory(appsDir.appendingPathComponent("Some.app/Contents")))
+    }
+
+    func testProcessDrainsLargeOutput() {
+        let result = ProcessRunner.run("/usr/bin/head", ["-c", "524288", "/dev/zero"])
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(result.output.utf8.count, 524288)
+    }
+
+    func testRejectsSymlinkAboveOutputDirectory() throws {
+        let link = tempRoot.appendingPathComponent("redirect")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: appsDir)
+        XCTAssertThrowsError(try ConfigStore.validateSafeOutputDirectory(link.appendingPathComponent("Nested")))
+    }
+
+    func testDuplicatePlanDoesNotCrashOrMutate() throws {
+        let plans = try makePlans()
+        XCTAssertThrowsError(try isolatedEngine.applyPlans(plans + plans, outputDirectory: outDirA))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outDirA.path))
     }
 }

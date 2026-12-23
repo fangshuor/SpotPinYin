@@ -1,3 +1,4 @@
+import AppKit
 import CoreServices
 import XCTest
 @testable import SpotPinyinCore
@@ -147,10 +148,20 @@ final class LauncherAndConfigTests: XCTestCase {
         try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
 
         let src = tempRoot.appendingPathComponent("stub_target.c")
-        try "int main(void) { return 0; }\n".write(to: src, atomically: true, encoding: .utf8)
+        let marker = tempRoot.appendingPathComponent("started")
+        let source = """
+        #include <stdio.h>
+        int main(void) {
+            FILE *f = fopen("\(marker.path)", "w");
+            if (!f) return 1;
+            return fclose(f);
+        }
+        """
+        try source.write(to: src, atomically: true, encoding: .utf8)
         let execPath = macosDir.appendingPathComponent("StubTarget").path
         let clangRes = ProcessRunner.run("/usr/bin/clang", [src.path, "-o", execPath])
-        guard clangRes.exitCode == 0 else { return }
+        try XCTSkipIf(clangRes.exitCode != 0 && !fm.fileExists(atPath: "/usr/bin/clang"), "Missing clang")
+        XCTAssertEqual(clangRes.exitCode, 0, clangRes.output)
 
         let targetPlist: [String: Any] = [
             "CFBundleIdentifier": "io.spotpinyin.test.stubtarget.\(UUID().uuidString.prefix(8))",
@@ -161,7 +172,7 @@ final class LauncherAndConfigTests: XCTestCase {
         ]
         try PropertyListSerialization.data(fromPropertyList: targetPlist, format: .xml, options: 0)
             .write(to: targetApp.appendingPathComponent("Contents/Info.plist"))
-        _ = ProcessRunner.run("/usr/bin/codesign", ["--force", "--sign", "-", targetApp.path])
+        XCTAssertEqual(ProcessRunner.run("/usr/bin/codesign", ["--force", "--sign", "-", targetApp.path]).exitCode, 0)
 
         let proxyPlist = try writeProxyPlist(
             targetBundleID: targetPlist["CFBundleIdentifier"] as? String,
@@ -171,8 +182,13 @@ final class LauncherAndConfigTests: XCTestCase {
         let t0 = Date()
         let launchRes = ProcessRunner.run(launcher.path, ["--no-alert", "--timeout", "4.0", "--plist", proxyPlist.path])
         let elapsedMs = Date().timeIntervalSince(t0) * 1000.0
-        // In GUI user session NSWorkspace.openApplication succeeds with 0; in headless CI it may return 1 (which is still not a fake 0 timeout!)
-        XCTAssertTrue(launchRes.exitCode == 0 || launchRes.exitCode == 1, "Unexpected exit code \(launchRes.exitCode): \(launchRes.output)")
+        if launchRes.exitCode == 1 && NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.calculator") == nil {
+            throw XCTSkip("LaunchServices unavailable: " + launchRes.output)
+        }
+        XCTAssertEqual(launchRes.exitCode, 0, launchRes.output)
+        let deadline = Date().addingTimeInterval(2)
+        while !fm.fileExists(atPath: marker.path) && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        XCTAssertTrue(fm.fileExists(atPath: marker.path), "The target must actually run")
         XCTAssertLessThan(elapsedMs, 4000.0)
     }
 
@@ -344,7 +360,12 @@ final class LauncherAndConfigTests: XCTestCase {
 
         let doctor = DoctorService(configStore: store, proxyGenerator: gen)
         let report = doctor.runDiagnostics(config: UserConfig(), outputDirectoryOverride: outDir.path, verifyAll: true)
-        XCTAssertFalse(report.hasFailures, "Doctor checks reported unexpected failure: \(report.checks)")
+        if report.spotlightServiceAvailable {
+            XCTAssertFalse(report.hasFailures, "Doctor checks reported unexpected failure: \(report.checks)")
+        } else {
+            let nonIndexFailures = report.checks.filter { $0.name != "Spotlight Root Index" && $0.status == .fail }
+            XCTAssertTrue(nonIndexFailures.isEmpty, "Unexpected non-Spotlight failure: \(nonIndexFailures)")
+        }
         XCTAssertEqual(report.verificationRows.count, 1)
         XCTAssertEqual(report.verificationRows[0].signatureStatus, .pass)
     }

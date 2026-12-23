@@ -1,170 +1,175 @@
 # SpotPinyin
 
-[简体中文文档](./README.zh-CN.md)
+<p align="center">
+  <strong>Search and launch Chinese &amp; localized apps in native macOS Spotlight without switching keyboards.</strong><br/>
+  Zero background daemons · Zero sensitive permissions · 100% native offline Swift · One-click zero-residue uninstall
+</p>
 
-> **Search Chinese apps in Spotlight without switching your keyboard.**  
-> No background processes. No extra permissions. Just Spotlight.
+<p align="center">
+  <a href="https://github.com/fangshuor/SpotPinYin/actions/workflows/ci.yml"><img src="https://github.com/fangshuor/SpotPinYin/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
+  <a href="https://github.com/fangshuor/SpotPinYin/releases"><img src="https://img.shields.io/github/v/release/fangshuor/SpotPinYin?include_prereleases&label=Release" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/macOS-13.0%2B%20(Universal)-black?logo=apple" alt="macOS 13+" />
+  <img src="https://img.shields.io/badge/Swift-5.10%2B-F05138?logo=swift&logoColor=white" alt="Swift 5.10+" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" /></a>
+</p>
 
----
-
-## Instant Spotlight Experience
-
-Once synced, open native macOS Spotlight (`⌘ + Space` or `⌘ + Space → ⌘ + 1` Applications search) and type directly:
-
-| Your Scenario | What You Type in Spotlight | Target Application |
-| :--- | :--- | :--- |
-| **1. English Keyboard (Pinyin / Initials)** | `bilibili`, `blbl`, `bili`, `b站` | **哔哩哔哩** (`/Applications/哔哩哔哩.app`) |
-| **2. Chinese Input Method Active (Candidate Bar Open)** | `wei xin`, `w x`, `w e cha t` *(no keyboard switch!)* | **WeChat / 微信** (`/Applications/WeChat.app`) |
-| **3. English macOS System Utilities in Pinyin** | `hdjsq`, `huodongjianshiqi` | **Activity Monitor / 活动监视器** |
-
-> *Tip for GIF recordings when publishing:* Record 5-second clips of the three rows above (`blbl` → 哔哩哔哩, Chinese IME `wei xin` + double `Return` → WeChat, and `hdjsq` → Activity Monitor) and embed them here.
-
----
-
-## Core Design Principles
-
-- **Zero background daemons:** SpotPinyin is a CLI sync tool; nothing stays resident in memory or CPU after `spotpinyin sync` finishes.
-- **Zero sensitive permissions:** Requires no Accessibility, Input Monitoring, Full Disk Access, or `sudo` privileges.
-- **Zero modifications to original apps:** Never alters `Info.plist`, extended attributes, or code signatures of your installed applications.
-- **Zero third-party dependencies:** Written in pure Swift using native Apple frameworks (`Foundation`, `AppKit`, `CoreServices`, `ImageIO`).
-- **100% offline:** Makes no network requests.
+<p align="center">
+  <a href="./README.zh-CN.md">简体中文文档</a> ·
+  <a href="https://github.com/fangshuor/SpotPinYin/releases/latest">Download Latest Release</a> ·
+  <a href="#cli-reference">CLI Reference</a> ·
+  <a href="#one-click-clean-uninstall">Uninstall</a> ·
+  <a href="#copyright-license--trademark-notice">Legal &amp; Trademarks</a>
+</p>
 
 ---
 
-## Headline Differentiator: Chinese IME Pre-Edit (`U+2006`) Compatibility
+## Why SpotPinyin?
 
-Most Pinyin launchers or scripts only consider plain ASCII strings (`bilibili` / `blbl`).  
-In real life, Chinese Mac users often open Spotlight **while macOS Simplified Pinyin (`SCIM.ITABC`) is still active**. As you type, the floating IME candidate bar segments your keystrokes and injects **`U+2006` (Six-Per-Em Space)** between syllables:
+Bilingual Mac users hit three recurring friction points every day when pressing `⌘ + Space` to open apps in macOS Spotlight:
 
-| Raw Keystrokes | Live Marked Text in Spotlight (`U+2006`) | Native Spotlight | With SpotPinyin |
-| :--- | :--- | :---: | :---: |
-| `bilibili` | `bi li bi li` | No app match | Matches **哔哩哔哩** |
-| `blbl` | `b l b l` | No app match | Matches **哔哩哔哩** |
-| `weixin` | `wei xin` | No app match | Matches **微信 (WeChat)** |
-| `Chrome` *(with `ime enable`)* | `ch r o me` / `ch ro` | No app match | Matches **Google Chrome** |
-| `Cursor` *(with `ime enable`)* | `cu r so r` | No app match | Matches **Cursor** |
+| Everyday Friction | Default macOS Spotlight | What You Type with SpotPinyin | Matched & Launched App |
+| :--- | :--- | :--- | :--- |
+| **1. English keyboard active, launching a Chinese app** | Forces switching IME to type Hanzi | `bilibili`, `blbl`, `bili`, `b站` | **哔哩哔哩** (`/Applications/哔哩哔哩.app`) |
+| **2. Chinese Pinyin IME active (candidate bar open)** | IME injects `U+2006` syllable spaces, breaking matches | `wei xin`, `w x`, `q q`, `w p s` | **WeChat / QQ / WPS Office** |
+| **3. English macOS UI or English-named Chinese bundles** | `WeChat`, `CapCut`, `DingTalk`, `Activity Monitor` lack Pinyin keywords | `wx`, `jy` / `jianying`, `dd`, `hdjsq`, `fd`, `yscfw` | **WeChat / CapCut (剪映) / DingTalk / Activity Monitor / Finder / Keychain Access** |
 
-SpotPinyin's `ChineseIMESegmenter` models Mandarin 413-syllable greedy segmentation, nasal boundary ambiguity (`fang an` vs `fan gan`, `xian yu` vs `xi an yu`), and transient mid-typing prefixes, writing both `U+0020` and `U+2006` variants into `CFBundleAlternateNames`.  
-*(Note: When the IME candidate bar is open, macOS's text input framework consumes the first `Return` to confirm raw letters and Spotlight uses the second `Return` to open the app—simply press `Return` twice without switching keyboards.)*
+Unlike heavy third-party launcher replacements, SpotPinyin **never hijacks your hotkeys, never replaces Spotlight, and runs zero background daemons**. Once synced, quit the app — macOS's native Spotlight index handles everything with zero runtime CPU or memory overhead.
 
 ---
 
-## Architecture & Safety Mechanisms
+## Key Highlights
 
-SpotPinyin generates lightweight ad-hoc signed `LSUIElement` proxy `.app` bundles in `~/Applications/SpotPinyin/`:
-
-- **Disk footprint:** The universal `SpotPinyinLauncher` binary is ~110 KB (~55 KB per architecture). Including the locally extracted `.icns` icon and code signature, each generated proxy `.app` averages **~195 KB** (~12 MB total for 63 applications).
-- **Launch forwarding:** `SpotPinyinLauncher` prefers the verified `SpotPinyinTargetPath` recorded at sync time (avoiding ambiguity when multiple copies exist) and falls back to `NSWorkspace.urlForApplication(withBundleIdentifier:)` if the original app was moved. Calling `NSWorkspace.openApplication` dispatches `kAEReopenApplication` (`rapp`) to reopen closed windows of running apps, typically completing IPC dispatch in **~35–90 ms** on Apple Silicon before exiting.
-- **Smart duplicate reduction (`--naming auto`):**
-  - If an app is already indexed by Spotlight in Chinese (e.g. `哔哩哔哩.app`), the proxy is named `Bilibili.app` and omits `"哔哩哔哩"` from `CFBundleAlternateNames`.
-  - If an app is indexed in English on an `en_US` system (e.g. `WeChat.app` or `Activity Monitor.app`), the proxy is named `微信.app` / `活动监视器.app` and omits the English title.
-  - Enabling English-IME bridges for pure-English apps (`spotpinyin ime enable Chrome`) creates a proxy sharing the English display name; keep global `english-ime` off by default and enable only for specific English apps you frequently type under Chinese IME.
-- **Multi-layer file safety:**
-  - Refuses dangerous top-level output directories (`/`, `/Applications`, `~/Applications`, `~/Desktop`, symlinks).
-  - Never overwrites or deletes any `.app` unless it carries **both** `SpotPinyinManaged = true` and the `io.github.spotpinyin.proxy.*` bundle identifier prefix (enforced even under `--force`).
-  - Stages and verifies `codesign` before performing atomic bundle replacement (`FileManager.replaceItemAt`), preserving existing proxies if signing or I/O fails.
-  - Maintains isolated manifests and `flock` process locks per output directory.
+- **Zero Background Daemons**: Quit the manager or CLI after syncing; everyday searching consumes **0% CPU and 0 MB RAM**.
+- **Zero Sensitive Permissions**: Requires no Accessibility, Input Monitoring, Full Disk Access, or `sudo` privileges.
+- **Zero Modifications to Original Apps**: Never touches `Info.plist`, extended attributes, or code signatures of installed applications — automatic updates and Gatekeeper checks continue untouched.
+- **Chinese IME Pre-Edit (`U+2006`) Segmentation**: Models macOS Simplified Pinyin (`SCIM.ITABC`) syllable splitting — including `U+2006` Six-Per-Em Space insertion and ambiguous nasal/hiatus boundaries (`fang an` vs `fan gan`, `xian yu` vs `xi an yu`) — so Spotlight matches live even before committing IME text.
+- **100% Out-of-the-Box Mainstream Chinese Mac App Coverage**:
+  - Reads `InfoPlist.loctable`, Simplified/Traditional `.lproj/InfoPlist.strings`, and modern macOS Cryptex/CoreServices system bundles (**Safari, Finder, Keychain Access, App Store, Activity Monitor, System Settings**, etc.).
+  - Built-in dictionary & bundle-identifier fallback for **80+ mainstream Chinese Mac apps** — even Electron/cross-platform apps with English `.app` bundle names (`WeChat.app`, `QQ.app`, `WPS Office.app`, `CapCut.app`, `DingTalk.app`, `Feishu.app`, `NeteaseMusic.app`, `BaiduNetdisk_mac.app`, `aDrive.app`, `Nutstore.app`, `ToDesk.app`, `Bob.app`) work out of the box, while keeping pure global English tools (`Xcode`, `Chrome`, `Cursor`) strictly opt-in.
+  - **Mandarin Polyphone & Traditional Chinese Accuracy**: Accurately resolves `音乐 (yue)`, `银行 (hang)`, `重庆 (chong)`, `长桥/长沙 (chang)`, `调度 (diao)`, `便笺 (bian)`, `番茄 (qie)`, `薄荷 (bo)`, `弹唱/弹窗 (tan)`, `拓词 (tuo)`, bidirectional `lv`/`lu` (`旅行`), and Traditional-to-Simplified normalization (`網易雲音樂 → wangyiyunyinyue / wyy`).
+- **Native SwiftUI Manager + Full-Featured CLI**: Shared configuration and `flock` concurrency protection, live Spotlight index query verification, short-alias conflict assignment, undo history, and **one-click zero-residue removal**.
 
 ---
 
-## Installation
+## Installation & Quick Start
 
-Verified on **macOS 27.2.1 (Build 26B131)**; supports **macOS 13.0+** on Apple Silicon (`arm64`) and Intel (`x86_64`).
+Supports **macOS 13 Ventura and later** (Universal `arm64` + `x86_64` native binaries).
 
-### Option 1: Homebrew
+### Option 1: Native macOS Manager App (Recommended)
+
+1. Download **`SpotPinyin-macos-universal.zip`** from [GitHub Releases](https://github.com/fangshuor/SpotPinYin/releases/latest), extract it, move `SpotPinyin.app` into `/Applications`, and open it.
+   > *Note: Prebuilt GitHub community builds may not carry Apple notarization yet. If Gatekeeper prompts on first launch, Control-click `SpotPinyin.app` → **Open**, or build locally from source below.*
+2. The window opens in **read-only preview mode** (Simplified Chinese UI):
+   - Use the sidebar (`⌘F`) to filter by **已选 (Selected)**, **全部 (All)**, or **冲突 (Conflicts)**. Switch to **全部** to add Chinese aliases or IME support for any English app.
+   - Click any suggested keyword chip on the detail pane to verify live Spotlight indexing on your Mac, or assign shared short initials (e.g. `ts`) to a specific app.
+3. Click **核对更改… (Review Changes)** (`⌘S`), inspect the planned additions/updates/removals, and click **保存并同步 (Save & Sync)**.
+4. Quit `SpotPinyin.app`, press `⌘ + Space`, and type `wx`, `blbl`, `wyy`, `jy`, `fd`, or `hdjsq`!
+
+### Option 2: Universal CLI Binary
+
+Download `spotpinyin-macos-universal.tar.gz` and its `.sha256` checksum from [GitHub Releases](https://github.com/fangshuor/SpotPinYin/releases/latest):
 
 ```bash
-# Install from local Formula (or tap once published):
-brew install --formula ./Formula/spotpinyin.rb
+(
+  set -e
+  shasum -a 256 -c spotpinyin-macos-universal.tar.gz.sha256
+  stage="$(mktemp -d)"
+  tar -xzf spotpinyin-macos-universal.tar.gz -C "$stage"
+  mkdir -p "$HOME/.local/bin" "$HOME/.local/libexec"
+  install -m 755 "$stage/bin/spotpinyin" "$HOME/.local/bin/"
+  install -m 755 "$stage/libexec/SpotPinyinLauncher" "$HOME/.local/libexec/"
+  "$HOME/.local/bin/spotpinyin" sync --dry-run
+)
+
+export PATH="$HOME/.local/bin:$PATH"
 spotpinyin sync
 ```
 
-### Option 2: Prebuilt Universal Binary (GitHub Releases)
+### Option 3: Build from Source (Zero External Dependencies)
 
-Download `spotpinyin-macos-universal.tar.gz` from GitHub Releases:
-
-```bash
-tar -xzf spotpinyin-macos-universal.tar.gz
-# Note: Prebuilt release binaries use ad-hoc signing until Developer ID notarization is configured.
-# If macOS Gatekeeper quarantines the downloaded archive, clear the quarantine attribute first:
-xattr -dr com.apple.quarantine bin/spotpinyin libexec/SpotPinyinLauncher
-
-mkdir -p ~/.local/bin ~/.local/libexec
-cp bin/spotpinyin ~/.local/bin/spotpinyin
-cp libexec/SpotPinyinLauncher ~/.local/libexec/SpotPinyinLauncher
-spotpinyin sync
-```
-
-### Option 3: Build from Source
-
-Requires Swift 5.10+ (Xcode or Command Line Tools):
+Requires Xcode or Command Line Tools with Swift 5.10+:
 
 ```bash
-git clone https://github.com/kevin/spotpinyin.git
-cd spotpinyin
+git clone https://github.com/fangshuor/SpotPinYin.git
+cd SpotPinYin
+
+# Build & bundle SpotPinyin.app locally
 swift build -c release
-BIN_DIR="$(swift build -c release --show-bin-path)"
-"$BIN_DIR/spotpinyin" sync
+stage="$(mktemp -d)"
+./scripts/bundle-manager.sh "$(swift build -c release --show-bin-path)" "$stage/SpotPinyin.app" 0.2.0
+open "$stage"
+
+# Or run the CLI directly
+"$(swift build -c release --show-bin-path)/spotpinyin" sync
+"$(swift build -c release --show-bin-path)/spotpinyin" doctor --verify-all
 ```
 
 ---
 
-## CLI Usage
+## Architecture & Multi-Layer File Safety
+
+- **Dual Indexing Backends**:
+  - **Direct / CLI Edition**: Generates ultra-lightweight (~195 KB each) `LSUIElement` proxy `.app` bundles in `~/Applications/SpotPinyin/` with `CFBundleAlternateNames` for native Top-Hit Application ranking in Spotlight.
+  - **App Sandbox (Mac App Store) Edition**: Automatically switches to Apple's `CoreSpotlight` (`CSSearchableIndex`) + `NSUserActivity` launch forwarding inside the sandbox container without emitting external executables.
+- **Strict File-System Guards**:
+  - Blocks dangerous top-level output paths (`/`, `/Applications`, `~/Applications`, `~/Desktop`, `~/Documents`, symlinks).
+  - Requires **both** `SpotPinyinManaged == true` and `io.github.spotpinyin.proxy.*` before overwriting or deleting any `.app` bundle (even with `--force`).
+  - Stages bundles in a temporary path, verifies `codesign --verify --deep --strict`, atomically swaps via `FileManager.replaceItemAt`, and cleans obsolete proxies last.
+  - Smart duplicate suppression (`--naming auto`) avoids showing duplicate identical display names alongside your original apps.
+
+---
+
+## One-Click Clean Uninstall
+
+- **In `SpotPinyin.app`**: Click **一键移除… (One-Click Remove)** directly in the bottom bar (or `File → 移除所有快捷方式…`). Optionally check **"同时清除个人设置与自定义别名（彻底卸载无残留）"** to wipe `~/.config/spotpinyin` as well, unregister all LaunchServices entries, and remove `~/Applications/SpotPinyin/` cleanly before dragging `SpotPinyin.app` to the Trash.
+- **Via CLI**:
+  ```bash
+  spotpinyin uninstall --dry-run   # Preview removals without touching disk
+  spotpinyin uninstall             # Remove all proxy apps, keep ~/.config/spotpinyin
+  spotpinyin uninstall --purge     # Complete zero-residue removal including config
+  ```
+
+---
+
+## CLI Reference
 
 ```bash
-# Preview discovered apps (scans up to 2 nested folder levels by default)
-spotpinyin scan
-spotpinyin scan --no-system
-
-# Create or incrementally update Spotlight Pinyin proxies
-spotpinyin sync
-
-# Persist configuration settings (survives future sync / add / remove runs)
-spotpinyin config show
-spotpinyin config set system-apps false
-spotpinyin config set naming auto
-spotpinyin config set scan-depth 2
-
-# Enable Chinese-IME candidate-box bridge only for specific pure-English apps
-spotpinyin ime enable "Google Chrome" Cursor
-spotpinyin ime disable Telegram
-spotpinyin ime list
-
-# Resolve shared short-alias collisions (e.g. assign 'ts' exclusively to 图书)
-spotpinyin prefer ts 图书
-spotpinyin prefer --list
-
-# Add or remove custom aliases for any app
-spotpinyin add "哔哩哔哩" bili b站
-spotpinyin add CapCut jianying jy 剪映
-spotpinyin remove CapCut jy
-
-# Preview any mutating command safely without touching disk (--dry-run)
-spotpinyin uninstall --dry-run
-spotpinyin add "抖音" tiktok --dry-run
-
-# Run comprehensive Spotlight index & signature verification across all proxies
-spotpinyin doctor --verify-all
-
-# Clean orphaned proxies or uninstall managed proxies
-spotpinyin clean
-spotpinyin uninstall          # Preserves ~/.config/spotpinyin
-spotpinyin uninstall --purge  # Also deletes ~/.config/spotpinyin
+spotpinyin scan [--no-system] [--json]
+spotpinyin sync [--dry-run] [--force]
+spotpinyin config <show|set|reset>
+spotpinyin ime <enable|disable|list> [App ...]
+spotpinyin prefer <alias> <App> | --list | --clear <alias>
+spotpinyin add <App-or-BundleID> <alias1> [alias2 ...] [--dry-run]
+spotpinyin remove <App-or-BundleID> [alias1 ...] [--dry-run]
+spotpinyin exclude <App-or-BundleID>
+spotpinyin include <App-or-BundleID>
+spotpinyin doctor [--verify-all | --verify <keyword>]
+spotpinyin pinyin "<Chinese text>"
+spotpinyin clean [--dry-run]
+spotpinyin uninstall [--purge] [--dry-run]
 ```
 
 ---
 
-## Testing & Release Packaging
+## Testing & Packaging
 
-SpotPinyin includes **137 automated XCTest cases** covering Pinyin polyphones, Traditional-to-Simplified normalization (`網易雲音樂`), built-in dictionary integrity audits, Chinese IME `U+2006` segmentation, bounded recursive scanning, overwrite/symlink protection, manifest isolation, `flock` concurrency, strict CLI flag validation, and real `SpotPinyinLauncher` binary execution:
+Includes **164 automated XCTest cases** validating Pinyin polyphone rules, dictionary non-shadowing audits, Traditional Chinese normalization, `U+2006` IME segmentation, symlink/overwrite protection, manifest isolation, `flock` concurrency, `CoreSpotlight` sandbox lifecycle, and real `SpotPinyinLauncher` binary execution:
 
 ```bash
 swift test
 ./scripts/package-release.sh v0.2.0
+./scripts/build-mas-pkg.sh v0.2.0
 ```
 
 ---
 
-## License
+## Copyright, License & Trademark Notice
 
-Released under the [MIT License](./LICENSE). Application icons are extracted locally on the user's Mac at sync time and are never redistributed in this repository.
+- **Open-Source License**: Released under the [MIT License](./LICENSE), Copyright © 2026 Enze Liu (`fangshuor`) and SpotPinyin Contributors.
+- **Privacy & Zero Asset Redistribution**:
+  - SpotPinyin operates **100% offline** with zero network requests, telemetry, or data collection (see [Resources/PrivacyInfo.xcprivacy](./Resources/PrivacyInfo.xcprivacy)).
+  - **No third-party application icons or proprietary assets are stored or redistributed** in this repository or its release archives; icons are read locally on the user's Mac from applications already installed on disk.
+- **Trademark Attribution & Non-Affiliation**:
+  - `Apple`, `macOS`, `Spotlight`, `Finder`, `Safari`, `App Store`, and `Keychain` are trademarks of Apple Inc., registered in the U.S. and other countries.
+  - All third-party product names and bundle identifiers referenced in built-in phonetic mappings are the property of their respective owners and are used strictly for local interoperability and nominative phonetic indexing.
+  - **SpotPinyin is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Apple Inc. or any third-party software vendor.**

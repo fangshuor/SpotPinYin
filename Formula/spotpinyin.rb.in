@@ -1,12 +1,12 @@
 class Spotpinyin < Formula
   desc "Search Chinese apps in macOS Spotlight without switching your keyboard"
-  homepage "https://github.com/kevin/spotpinyin"
-  url "https://github.com/kevin/spotpinyin/releases/download/v0.2.0/spotpinyin-macos-universal.tar.gz"
-  version "0.2.0"
-  sha256 "6767e1c573a682cc80c939b011bc0ee67a8e278cdfd9963efd90748d5d387090"
+  homepage "@HOMEPAGE@"
+  url "@DOWNLOAD@"
+  version "@VERSION@"
+  sha256 "@SHA256@"
   license "MIT"
 
-  depends_on :macos
+  depends_on macos: :ventura
 
   def install
     bin.install "bin/spotpinyin"

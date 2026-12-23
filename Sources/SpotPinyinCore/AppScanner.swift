@@ -15,7 +15,9 @@ public struct AppScanner: Sendable {
         "library", "documentation", "node_modules", "__macosx", "trash"
     ]
 
-    public init() {}
+    private let scanRoots: [URL]?
+    public init() { scanRoots = nil }
+    init(scanRoots: [URL]) { self.scanRoots = scanRoots }
 
     public static func defaultApplicationDirectories(includeSystemApps: Bool, extraDirectories: [String] = []) -> [URL] {
         let homeApps = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
@@ -27,8 +29,12 @@ public struct AppScanner: Sendable {
         ]
         if includeSystemApps {
             paths.append(contentsOf: [
+                "/Applications/Safari.app",
+                "/System/Cryptexes/App/System/Applications",
                 "/System/Applications",
-                "/System/Applications/Utilities"
+                "/System/Applications/Utilities",
+                "/System/Library/CoreServices/Finder.app",
+                "/System/Library/CoreServices/Applications"
             ])
         }
         for extra in extraDirectories {
@@ -46,7 +52,7 @@ public struct AppScanner: Sendable {
         excludedOutputDirectory: URL? = nil,
         extraDirectories: [String] = []
     ) -> [DiscoveredApp] {
-        let dirs = Self.defaultApplicationDirectories(
+        let dirs = scanRoots ?? Self.defaultApplicationDirectories(
             includeSystemApps: includeSystemApps,
             extraDirectories: extraDirectories
         )
@@ -67,7 +73,36 @@ public struct AppScanner: Sendable {
         var visitedDirectories = Set<String>()
         var seenBundleIDs = Set<String>()
 
+        func recordAppBundle(_ entry: URL) {
+            let resolved = entry.resolvingSymlinksInPath().standardizedFileURL
+            if let excludedPath = excludedPath,
+               resolved.path == excludedPath || resolved.path.hasPrefix(excludedPath + "/") {
+                return
+            }
+
+            let dedupPathKey = fm.fileExists(atPath: resolved.appendingPathComponent("Contents/Info.plist").path)
+                ? resolved.path
+                : entry.standardizedFileURL.path
+            guard seenCanonicalAppPaths.insert(dedupPathKey).inserted else {
+                return
+            }
+
+            guard let app = inspectAppBundle(at: entry, resolvedURL: resolved) else {
+                return
+            }
+            if app.bundleIdentifier.hasPrefix(Self.proxyBundleIDPrefix) {
+                return
+            }
+            if seenBundleIDs.insert(app.bundleIdentifier).inserted {
+                discovered.append(app)
+            }
+        }
+
         func scanDirectory(_ dir: URL, depth: Int) {
+            if dir.pathExtension.lowercased() == "app" {
+                recordAppBundle(dir)
+                return
+            }
             let canonicalDir = ConfigStore.canonicalDirectoryPath(dir)
             if let excludedPath = excludedPath,
                canonicalDir == excludedPath || canonicalDir.hasPrefix(excludedPath + "/") {
@@ -91,28 +126,7 @@ public struct AppScanner: Sendable {
 
                 let ext = entry.pathExtension.lowercased()
                 if ext == "app" {
-                    let resolved = entry.resolvingSymlinksInPath().standardizedFileURL
-                    if let excludedPath = excludedPath,
-                       resolved.path == excludedPath || resolved.path.hasPrefix(excludedPath + "/") {
-                        continue
-                    }
-
-                    let dedupPathKey = fm.fileExists(atPath: resolved.appendingPathComponent("Contents/Info.plist").path)
-                        ? resolved.path
-                        : entry.standardizedFileURL.path
-                    guard seenCanonicalAppPaths.insert(dedupPathKey).inserted else {
-                        continue
-                    }
-
-                    guard let app = inspectAppBundle(at: entry, resolvedURL: resolved) else {
-                        continue
-                    }
-                    if app.bundleIdentifier.hasPrefix(Self.proxyBundleIDPrefix) {
-                        continue
-                    }
-                    if seenBundleIDs.insert(app.bundleIdentifier).inserted {
-                        discovered.append(app)
-                    }
+                    recordAppBundle(entry)
                     // Never descend inside an .app bundle!
                     continue
                 }

@@ -67,7 +67,7 @@ public struct DiscoveredApp: Equatable, Codable, Sendable {
                 return text
             }
         }
-        return nil
+        return BuiltinDictionary.fallbackChineseName(forBundleIdentifier: bundleIdentifier)
     }
 }
 

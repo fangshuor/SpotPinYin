@@ -16,17 +16,16 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Test, Build Universal Binary, Stamp Formula & Verify Package
-        env:
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          chmod +x scripts/package-release.sh
-          scripts/package-release.sh "${GITHUB_REF_NAME}"
+        run: scripts/package-release.sh "$GITHUB_REF_NAME"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: true
           files: |
             dist/spotpinyin-macos-universal.tar.gz
             dist/spotpinyin-macos-universal.tar.gz.sha256
             dist/spotpinyin.rb
+            dist/SpotPinyin-macos-universal.zip
+            dist/SpotPinyin-macos-universal.zip.sha256
           generate_release_notes: true

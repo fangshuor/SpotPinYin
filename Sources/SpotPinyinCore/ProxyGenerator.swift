@@ -59,7 +59,7 @@ public struct ProxyGenerator: Sendable {
         if let explicit = explicitLauncherURL {
             candidates.append(explicit)
         } else {
-            let arg0 = URL(fileURLWithPath: CommandLine.arguments[0])
+            let arg0 = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
             let resolvedArg0 = arg0.resolvingSymlinksInPath()
 
             for execURL in [arg0, resolvedArg0] {
@@ -68,35 +68,12 @@ public struct ProxyGenerator: Sendable {
                 candidates.append(dir.deletingLastPathComponent().appendingPathComponent("libexec/\(Self.launcherBinaryName)"))
             }
 
-            let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+            // XCTest runs inside a test bundle alongside the compiled launcher.
             #if DEBUG
-            let buildDirs = [
-                ".build/out/Products/Debug",
-                ".build/debug",
-                ".build/arm64-apple-macosx/debug",
-                ".build/x86_64-apple-macosx/debug",
-                ".build/out/Products/Release",
-                ".build/apple/Products/Release",
-                ".build/release",
-                ".build/arm64-apple-macosx/release",
-                ".build/x86_64-apple-macosx/release"
-            ]
-            #else
-            let buildDirs = [
-                ".build/out/Products/Release",
-                ".build/apple/Products/Release",
-                ".build/release",
-                ".build/arm64-apple-macosx/release",
-                ".build/x86_64-apple-macosx/release",
-                ".build/out/Products/Debug",
-                ".build/debug",
-                ".build/arm64-apple-macosx/debug",
-                ".build/x86_64-apple-macosx/debug"
-            ]
-            #endif
-            for rel in buildDirs {
-                candidates.append(cwd.appendingPathComponent("\(rel)/\(Self.launcherBinaryName)"))
+            for bundle in Bundle.allBundles where bundle.bundleURL.pathExtension == "xctest" {
+                candidates.append(bundle.bundleURL.deletingLastPathComponent().appendingPathComponent(Self.launcherBinaryName))
             }
+            #endif
         }
 
         var searched: [String] = []
@@ -138,7 +115,8 @@ public struct ProxyGenerator: Sendable {
 
         // Pre-flight safety check BEFORE creating or modifying anything:
         // Never overwrite symlinks or unmanaged user applications (even with --force).
-        if Self.itemExistsOrIsSymlink(at: finalBundleURL) {
+        func validateDestination() throws {
+            guard Self.itemExistsOrIsSymlink(at: finalBundleURL) else { return }
             if Self.isSymbolicLink(at: finalBundleURL) {
                 throw ProxyGeneratorError.symlinkConflict(path: finalBundleURL.path)
             }
@@ -157,6 +135,7 @@ public struct ProxyGenerator: Sendable {
             }
         }
 
+        try validateDestination()
         let stagingBundleURL = outputDirectory.appendingPathComponent(
             ".\(plan.proxyBundleName).staging-\(UUID().uuidString.prefix(8)).app",
             isDirectory: true
@@ -226,6 +205,7 @@ public struct ProxyGenerator: Sendable {
         // 5. True atomic swap into place (existing proxy stays intact if replaceItemAt fails)
         do {
             if Self.itemExistsOrIsSymlink(at: finalBundleURL) {
+                try validateDestination()
                 _ = try fm.replaceItemAt(
                     finalBundleURL,
                     withItemAt: stagingBundleURL,
@@ -248,6 +228,13 @@ public struct ProxyGenerator: Sendable {
     public static func triggerSpotlightImport(directory: URL) {
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         _ = ProcessRunner.run("/usr/bin/mdimport", [directory.path])
+    }
+
+    public static func unregisterFromLaunchServices(paths: [String]) {
+        guard !paths.isEmpty else { return }
+        let lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+        guard FileManager.default.isExecutableFile(atPath: lsregister) else { return }
+        _ = ProcessRunner.run(lsregister, ["-u"] + paths)
     }
 
     public static func isSymbolicLink(at url: URL) -> Bool {
@@ -290,12 +277,26 @@ public struct ProxyGenerator: Sendable {
 
         // Require BOTH SpotPinyinManaged == true AND the dedicated proxy bundle ID prefix
         let isManaged = hasManagedFlag && hasManagedPrefix
+            && url.pathExtension.lowercased() == "app"
+            && targetBID?.isEmpty == false && targetPath?.hasPrefix("/") == true
+            && plist["CFBundleExecutable"] as? String == Self.launcherBinaryName
         return ManagedBundleInspection(
             isManaged: isManaged,
             proxyBundleIdentifier: bid,
             targetBundleIdentifier: targetBID,
             targetPath: targetPath
         )
+    }
+
+    static func matchesPlan(at url: URL, plan: AppAliasPlan) -> Bool {
+        guard let data = try? Data(contentsOf: url.appendingPathComponent("Contents/Info.plist")),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return false }
+        return info["SpotPinyinFingerprint"] as? String == plan.fingerprint
+            && info["SpotPinyinTargetBundleID"] as? String == plan.app.bundleIdentifier
+            && info["CFBundleIdentifier"] as? String == plan.proxyBundleIdentifier
+            && info["SpotPinyinTargetPath"] as? String == plan.app.bundleURL.path
+            && info["CFBundleAlternateNames"] as? [String] == plan.alternateNames
     }
 
     public static func isSpotPinyinManagedBundle(at url: URL) -> Bool {
@@ -320,12 +321,12 @@ public enum ProcessRunner {
 
         do {
             try process.run()
-            process.waitUntilExit()
         } catch {
             return Result(exitCode: -1, output: error.localizedDescription)
         }
 
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
         let text = String(data: data, encoding: .utf8) ?? ""
         return Result(exitCode: process.terminationStatus, output: text)
     }

@@ -39,7 +39,9 @@ public struct ConfigStore: Sendable {
         self.manifestsDirectory = resolvedConfigDir.appendingPathComponent("manifests", isDirectory: true)
         self.locksDirectory = resolvedConfigDir.appendingPathComponent("locks", isDirectory: true)
         self.defaultOutputDirectory = defaultOutputDirectory
-            ?? home.appendingPathComponent("Applications/SpotPinyin", isDirectory: true)
+            ?? (RuntimeEnvironment.isAppSandboxed
+                ? resolvedConfigDir.appendingPathComponent("CoreSpotlightShortcuts", isDirectory: true)
+                : home.appendingPathComponent("Applications/SpotPinyin", isDirectory: true))
     }
 
     public func loadConfig() throws -> UserConfig {
@@ -90,6 +92,15 @@ public struct ConfigStore: Sendable {
             throw ConfigStoreError.unsafeOutputDirectory(path: rawPath, reason: "Cannot use root directory.")
         }
 
+        // Reject redirected ancestors too, except the standard Darwin temporary-directory aliases.
+        var ancestor = url.standardizedFileURL.deletingLastPathComponent()
+        while ancestor.path != "/" && !ancestor.path.isEmpty {
+            if !["/tmp", "/var", "/etc"].contains(ancestor.path), ProxyGenerator.isSymbolicLink(at: ancestor) {
+                throw ConfigStoreError.unsafeOutputDirectory(path: rawPath, reason: "Symbolic link in output path.")
+            }
+            ancestor.deleteLastPathComponent()
+        }
+
         // Reject symbolic link output directories
         if let attrs = try? fm.attributesOfItem(atPath: rawPath),
            let fileType = attrs[.type] as? FileAttributeType,
@@ -122,14 +133,15 @@ public struct ConfigStore: Sendable {
             "\(home)/Library"
         ]
 
-        if forbiddenExactPaths.contains(canonical) {
+        if forbiddenExactPaths.contains(where: { $0.caseInsensitiveCompare(canonical) == .orderedSame })
+            || canonical.split(separator: "/").contains(where: { $0.lowercased().hasSuffix(".app") }) {
             throw ConfigStoreError.unsafeOutputDirectory(
                 path: rawPath,
                 reason: "Cannot use top-level system or user directory directly; choose a dedicated subfolder such as ~/Applications/SpotPinyin."
             )
         }
 
-        if canonical.hasPrefix("/System/") {
+        if canonical.lowercased().hasPrefix("/system/") {
             throw ConfigStoreError.unsafeOutputDirectory(path: rawPath, reason: "Cannot write inside /System.")
         }
     }
@@ -155,6 +167,20 @@ public struct ConfigStore: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
+        func checked(_ manifest: SyncManifest, at url: URL) throws -> SyncManifest {
+            guard (1...SyncManifest.currentVersion).contains(manifest.version),
+                  Self.canonicalDirectoryPath(URL(fileURLWithPath: manifest.outputDirectory)) == canonicalOut,
+                  manifest.proxies.allSatisfy({ key, record in
+                      let proxy = URL(fileURLWithPath: record.proxyBundlePath).standardizedFileURL
+                      return key == record.targetBundleIdentifier
+                          && proxy.lastPathComponent == record.proxyBundleName + ".app"
+                          && Self.canonicalDirectoryPath(proxy.deletingLastPathComponent()) == canonicalOut
+                  }) else {
+                throw ConfigStoreError.corruptedManifest(path: url.path, reason: "Invalid version, output directory or proxy record.")
+            }
+            return manifest
+        }
+
         if fm.fileExists(atPath: isolatedURL.path) {
             let data: Data
             do {
@@ -166,7 +192,7 @@ public struct ConfigStore: Sendable {
                 throw ConfigStoreError.corruptedManifest(path: isolatedURL.path, reason: "Manifest file is empty.")
             }
             do {
-                return try decoder.decode(SyncManifest.self, from: data)
+                return try checked(decoder.decode(SyncManifest.self, from: data), at: isolatedURL)
             } catch {
                 throw ConfigStoreError.corruptedManifest(path: isolatedURL.path, reason: error.localizedDescription)
             }
@@ -192,7 +218,7 @@ public struct ConfigStore: Sendable {
             }
             let legacyCanonical = Self.canonicalDirectoryPath(URL(fileURLWithPath: legacy.outputDirectory, isDirectory: true))
             if legacyCanonical == canonicalOut {
-                return legacy
+                return try checked(legacy, at: legacyManifestFileURL)
             }
         }
 
@@ -217,7 +243,7 @@ public struct ConfigStore: Sendable {
             decoder.dateDecodingStrategy = .iso8601
             if let legacy = try? decoder.decode(SyncManifest.self, from: legacyData),
                Self.canonicalDirectoryPath(URL(fileURLWithPath: legacy.outputDirectory, isDirectory: true)) == Self.canonicalDirectoryPath(outputDirectory) {
-                try? fm.removeItem(at: legacyManifestFileURL)
+                try fm.removeItem(at: legacyManifestFileURL)
             }
         }
     }
@@ -246,11 +272,8 @@ public struct ConfigStore: Sendable {
         }
         // Resolve parent symlinks (e.g. /var -> /private/var on macOS!) even before child dir is created
         let parent = standardized.deletingLastPathComponent()
-        if FileManager.default.fileExists(atPath: parent.path) {
-            return parent.resolvingSymlinksInPath()
-                .appendingPathComponent(standardized.lastPathComponent, isDirectory: true)
-                .standardizedFileURL.path
-        }
-        return standardized.path
+        guard parent.path != standardized.path else { return standardized.path }
+        return URL(fileURLWithPath: canonicalDirectoryPath(parent), isDirectory: true)
+            .appendingPathComponent(standardized.lastPathComponent, isDirectory: true).path
     }
 }

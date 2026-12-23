@@ -31,7 +31,7 @@ public final class AdvisoryFileLock {
         let dir = lockFileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let fd = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        let fd = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             throw FileLockError.lockAcquisitionFailed(path: lockFileURL.path, errnoValue: errno)
         }
@@ -69,8 +69,10 @@ public final class AdvisoryFileLock {
     public static func withLock<T>(
         at lockURL: URL,
         timeoutSeconds: TimeInterval = 2.0,
+        dryRun: Bool = false,
         body: () throws -> T
     ) throws -> T {
+        if dryRun { return try body() }
         let lock = AdvisoryFileLock(lockFileURL: lockURL)
         try lock.acquire(timeoutSeconds: timeoutSeconds)
         defer { lock.release() }

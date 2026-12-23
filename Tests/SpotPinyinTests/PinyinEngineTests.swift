@@ -268,4 +268,27 @@ final class PinyinEngineTests: XCTestCase {
         let deduped = PinyinEngine.deduplicatePreservingOrder(["Bili", "bili", "BLBL", "blbl", "b站"])
         XCTAssertEqual(deduped, ["Bili", "BLBL", "b站"])
     }
+
+    func testMainstreamAppPolyphonesAndBidirectionalLvLuVariants() {
+        XCTAssertEqual(engine.convert("番茄小说").fullPinyin, "fanqiexiaoshuo")
+        XCTAssertEqual(engine.convert("番茄小说").initials, "fqxs")
+        XCTAssertEqual(engine.convert("薄荷健康").fullPinyin, "bohejiankang")
+        XCTAssertEqual(engine.convert("音乐弹唱").fullPinyin, "yinyuetanchang")
+        XCTAssertEqual(engine.convert("弹窗拦截").fullPinyin, "tanchuanglanjie")
+        XCTAssertEqual(engine.convert("拓词").fullPinyin, "tuoci")
+        XCTAssertEqual(engine.convert("厦门银行").fullPinyin, "xiamenyinhang")
+        XCTAssertEqual(engine.convert("长沙银行").fullPinyin, "changshayinhang")
+        XCTAssertEqual(engine.convert("一目了然").fullPinyin, "yimuliaoran")
+        XCTAssertEqual(engine.convert("智能泊车").fullPinyin, "zhinengboche")
+        XCTAssertEqual(engine.convert("角色扮演").fullPinyin, "juesebanyan")
+        XCTAssertEqual(engine.convert("民族器乐").fullPinyin, "minzuqiyue")
+
+        let ctrip = engine.convert("携程旅行")
+        XCTAssertEqual(ctrip.fullPinyin, "xiechenglvxing")
+        XCTAssertTrue(ctrip.dictionaryAliases.contains("xiechengluxing"))
+
+        let customTravel = engine.convert("山水旅行社")
+        XCTAssertEqual(customTravel.fullPinyin, "shanshuilvxingshe")
+        XCTAssertTrue(customTravel.dictionaryAliases.contains("shanshuiluxingshe"))
+    }
 }

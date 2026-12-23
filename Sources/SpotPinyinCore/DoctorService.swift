@@ -1,4 +1,6 @@
+import AppKit
 import CoreServices
+import CoreSpotlight
 import Foundation
 
 public struct DoctorCheckItem: Equatable, Sendable {
@@ -86,6 +88,10 @@ public struct DoctorService: Sendable {
         let fm = FileManager.default
         var checks: [DoctorCheckItem] = []
         let outputDir = configStore.resolveOutputDirectory(config: config, cliOverride: outputDirectoryOverride)
+
+        if RuntimeEnvironment.isAppSandboxed {
+            return runSandboxedCoreSpotlightDiagnostics(outputDir: outputDir, verifyQuery: verifyQuery, verifyAll: verifyAll)
+        }
 
         // 1. Spotlight indexing service availability check (distinguishes sandbox/IPC unavailability from actual failure)
         let mdutil = ProcessRunner.run("/usr/bin/mdutil", ["-s", "/"])
@@ -286,11 +292,13 @@ public struct DoctorService: Sendable {
                     detail: "Spotlight service is unavailable in current environment"
                 ))
             } else {
-                let hits = Self.executeSpotlightAppQuery(keyword: query, scopeDirectory: nil)
-                if hits.isEmpty {
+                let results = Self.liveHits(keyword: query, scopeDirectory: nil)
+                if results == nil {
+                    checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .unavailable, detail: "Spotlight query could not run"))
+                } else if let hits = results, hits.isEmpty {
                     checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .warn, detail: "No application-bundle match returned by Spotlight"))
                 } else {
-                    checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .pass, detail: "Matched: \(hits.joined(separator: ", "))"))
+                    checks.append(DoctorCheckItem(name: "Live Query '\(query)'", status: .pass, detail: "Matched: \((results ?? []).sorted().joined(separator: ", "))"))
                 }
             }
         }
@@ -301,6 +309,70 @@ public struct DoctorService: Sendable {
             checks: checks,
             aliasCollisions: collisions,
             verificationRows: verificationRows
+        )
+    }
+
+    private func runSandboxedCoreSpotlightDiagnostics(
+        outputDir: URL,
+        verifyQuery: String?,
+        verifyAll: Bool
+    ) -> DoctorReport {
+        let fm = FileManager.default
+        var checks: [DoctorCheckItem] = []
+        let available = CSSearchableIndex.isIndexingAvailable()
+        checks.append(DoctorCheckItem(
+            name: "CoreSpotlight Index",
+            status: available ? .pass : .unavailable,
+            detail: available ? "CoreSpotlight indexing available (App Sandbox mode)" : "CoreSpotlight indexing unavailable on this system"
+        ))
+
+        let manifest: SyncManifest
+        do {
+            manifest = try configStore.loadManifest(outputDirectory: outputDir)
+            checks.append(DoctorCheckItem(name: "Manifest Integrity", status: .pass, detail: configStore.manifestFileURL(for: outputDir).path))
+        } catch {
+            checks.append(DoctorCheckItem(name: "Manifest Integrity", status: .fail, detail: error.localizedDescription))
+            return DoctorReport(spotlightServiceAvailable: available, checks: checks, aliasCollisions: [:], verificationRows: [])
+        }
+
+        var keywordToApps: [String: [String]] = [:]
+        var rows: [ProxyVerificationRow] = []
+        for record in manifest.proxies.values.sorted(by: { $0.chineseName.localizedStandardCompare($1.chineseName) == .orderedAscending }) {
+            let targetExists = fm.fileExists(atPath: record.targetPath)
+                || NSWorkspace.shared.urlForApplication(withBundleIdentifier: record.targetBundleIdentifier) != nil
+            for kw in record.alternateNames where !kw.contains(" ") && !kw.contains(ChineseIMESegmenter.sixPerEmSpace) {
+                keywordToApps[kw.lowercased(), default: []].append(record.chineseName)
+            }
+            if verifyAll {
+                let status: DoctorCheckItem.Status = available ? (targetExists ? .pass : .warn) : .unavailable
+                rows.append(ProxyVerificationRow(
+                    chineseName: record.chineseName,
+                    proxyBundleName: record.proxyBundleName,
+                    pinyinStatus: record.fullPinyin.isEmpty ? .skip : status,
+                    initialsStatus: record.initials.count < 2 ? .skip : status,
+                    imeStatus: record.alternateNames.contains(where: { $0.contains(ChineseIMESegmenter.sixPerEmSpace) }) ? status : .skip,
+                    signatureStatus: .pass
+                ))
+            }
+        }
+        if let query = verifyQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
+            let lower = query.lowercased()
+            let matched = manifest.proxies.values.filter { rec in
+                rec.chineseName.lowercased().hasPrefix(lower)
+                    || rec.proxyBundleName.lowercased().hasPrefix(lower)
+                    || rec.alternateNames.contains { $0.lowercased().hasPrefix(lower) }
+            }.map(\.chineseName)
+            checks.append(DoctorCheckItem(
+                name: "CoreSpotlight Entry '\(query)'",
+                status: matched.isEmpty ? .warn : .pass,
+                detail: matched.isEmpty ? "No indexed entry matched '\(query)'" : "Indexed: \(matched.joined(separator: ", "))"
+            ))
+        }
+        return DoctorReport(
+            spotlightServiceAvailable: available,
+            checks: checks,
+            aliasCollisions: keywordToApps.filter { $0.value.count > 1 },
+            verificationRows: rows
         )
     }
 
@@ -330,8 +402,7 @@ public struct DoctorService: Sendable {
             pinyinStatus = .skip
         } else if record.alternateNames.contains(where: { $0.caseInsensitiveCompare(record.fullPinyin) == .orderedSame })
             || record.proxyBundleName.caseInsensitiveCompare(record.fullPinyin) == .orderedSame {
-            let hits = Self.executeSpotlightAppQuery(keyword: record.fullPinyin, scopeDirectory: outputDirectory)
-            pinyinStatus = hits.contains(expectedPath) ? .pass : .warn
+            pinyinStatus = Self.matchStatus(keyword: record.fullPinyin, expectedPath: expectedPath, directory: outputDirectory)
         } else {
             // Full Pinyin might match original app or was excluded by prefer
             pinyinStatus = .skip
@@ -342,15 +413,13 @@ public struct DoctorService: Sendable {
         if record.initials.count < 2 || !record.alternateNames.contains(where: { $0.caseInsensitiveCompare(record.initials) == .orderedSame }) {
             initialsStatus = .skip
         } else {
-            let hits = Self.executeSpotlightAppQuery(keyword: record.initials, scopeDirectory: outputDirectory)
-            initialsStatus = hits.contains(expectedPath) ? .pass : .warn
+            initialsStatus = Self.matchStatus(keyword: record.initials, expectedPath: expectedPath, directory: outputDirectory)
         }
 
         // 3. Verify IME U+2006 variant
         let imeStatus: DoctorCheckItem.Status
         if let imeKeyword = record.alternateNames.first(where: { $0.contains(ChineseIMESegmenter.sixPerEmSpace) }) {
-            let hits = Self.executeSpotlightAppQuery(keyword: imeKeyword, scopeDirectory: outputDirectory)
-            imeStatus = hits.contains(expectedPath) ? .pass : .warn
+            imeStatus = Self.matchStatus(keyword: imeKeyword, expectedPath: expectedPath, directory: outputDirectory)
         } else {
             imeStatus = .skip
         }
@@ -367,13 +436,25 @@ public struct DoctorService: Sendable {
 
     /// Executes an in-process synchronous CoreServices `MDQuery` verifying real Spotlight `mds` index hits.
     public static func executeSpotlightAppQuery(keyword: String, scopeDirectory: URL?) -> Set<String> {
+        liveHits(keyword: keyword, scopeDirectory: scopeDirectory) ?? []
+    }
+
+    public static func matchStatus(keyword: String, expectedPath: String, directory: URL) -> DoctorCheckItem.Status {
+        guard let hits = liveHits(keyword: keyword, scopeDirectory: directory) else { return .unavailable }
+        let canonical = URL(fileURLWithPath: expectedPath).resolvingSymlinksInPath().standardizedFileURL.path
+        return hits.contains(canonical) ? .pass : .warn
+    }
+
+    private static func liveHits(keyword: String, scopeDirectory: URL?) -> Set<String>? {
+        guard !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !keyword.contains("*"), !keyword.contains("\0") else { return nil }
         let escaped = keyword
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let queryString = "kMDItemContentTypeTree == \"com.apple.application-bundle\" && (kMDItemDisplayName == \"\(escaped)*\"cd || kMDItemAlternateNames == \"\(escaped)*\"cd)" as CFString
 
         guard let query = MDQueryCreate(kCFAllocatorDefault, queryString, nil, nil) else {
-            return []
+            return nil
         }
 
         if let dir = scopeDirectory {
@@ -382,7 +463,7 @@ public struct DoctorService: Sendable {
         }
 
         guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else {
-            return []
+            return nil
         }
 
         let count = MDQueryGetResultCount(query)

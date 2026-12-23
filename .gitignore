@@ -1,7 +1,6 @@
 .DS_Store
 /.build
 /dist
-/dist-mas
 /Packages
 xcuserdata/
 DerivedData/

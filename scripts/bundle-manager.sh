@@ -34,7 +34,7 @@ fi
 SDK_VER="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo "14.0")"
 SDK_BUILD="$(xcrun --sdk macosx --show-sdk-build-version 2>/dev/null || echo "23A344")"
 # DTXcodeBuild must be the installed Xcode's own build (version.plist). Xcode's Info.plist
-# DTXcodeBuild names the internal build that compiled Xcode; App Store Connect rejects it (90301).
+# DTXcodeBuild names the internal build that compiled Xcode, not the installed release.
 XCODE_CONTENTS="$(dirname "$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)")"
 DT_XCODE="$(plutil -extract DTXcode raw "$XCODE_CONTENTS/Info.plist" 2>/dev/null || echo "1500")"
 DT_XCODE_BUILD="$(plutil -extract ProductBuildVersion raw "$XCODE_CONTENTS/version.plist" 2>/dev/null || echo "15A240d")"

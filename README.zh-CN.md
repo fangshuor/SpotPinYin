@@ -58,7 +58,7 @@
 ### 方式一：图形界面应用（推荐大多数用户）
 
 1. 前往 [GitHub Releases](https://github.com/fangshuor/SpotPinYin/releases/latest) 下载 **`SpotPinyin-macos-universal.zip`** 并解压，将 `SpotPinyin.app` 拖入 `/Applications`（应用程序）目录打开。
-   > *提示：若首次打开未公证构建时系统提示无法验证开发者，可在访达中按住 `Control` 右键点击 `SpotPinyin.app` 选择“打开”，或使用下方源码一键编译。*
+   > *预编译版本已使用 Apple Developer ID 签名并通过 Apple 公证。*
 2. 打开窗口后仅做只读预览，不会自动改动磁盘：
    - **左侧边栏**：可按“已选 / 全部 / 冲突”筛选，支持用 `⌘F` 搜索应用名、全拼或首字母；切到“全部”可为任意纯英文应用（如 `Chrome`、`Cursor`）开启中文输入法分词支持或添加中文简称。
    - **右侧详情页**：可点击任意推荐搜索词**实时查询本机 Spotlight 索引是否命中**；遇到多个应用共用缩写（如 `ts` 同时匹配“图书”与“提示”），可一键点击“只分配给此应用”。
@@ -229,9 +229,6 @@ swift test
 
 # 使用本机 Apple Developer ID 证书自动签名与公证（可选）
 ./scripts/sign-and-notarize.sh v0.2.0
-
-# 构建符合 Mac App Store 沙盒规范的上架安装包（dist-mas/）
-./scripts/build-mas-pkg.sh v0.2.0
 ```
 
 ---

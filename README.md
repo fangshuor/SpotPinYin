@@ -58,7 +58,7 @@ Supports **macOS 13 Ventura and later** (Universal `arm64` + `x86_64` native bin
 ### Option 1: Native macOS Manager App (Recommended)
 
 1. Download **`SpotPinyin-macos-universal.zip`** from [GitHub Releases](https://github.com/fangshuor/SpotPinYin/releases/latest), extract it, move `SpotPinyin.app` into `/Applications`, and open it.
-   > *Note: Prebuilt GitHub community builds may not carry Apple notarization yet. If Gatekeeper prompts on first launch, Control-click `SpotPinyin.app` → **Open**, or build locally from source below.*
+   > *Prebuilt releases are signed with an Apple Developer ID and notarized by Apple.*
 2. The window opens in **read-only preview mode** (Simplified Chinese UI):
    - Use the sidebar (`⌘F`) to filter by **已选 (Selected)**, **全部 (All)**, or **冲突 (Conflicts)**. Switch to **全部** to add Chinese aliases or IME support for any English app.
    - Click any suggested keyword chip on the detail pane to verify live Spotlight indexing on your Mac, or assign shared short initials (e.g. `ts`) to a specific app.
@@ -158,7 +158,6 @@ Includes **164 automated XCTest cases** validating Pinyin polyphone rules, dicti
 ```bash
 swift test
 ./scripts/package-release.sh v0.2.0
-./scripts/build-mas-pkg.sh v0.2.0
 ```
 
 ---

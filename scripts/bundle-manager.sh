@@ -33,8 +33,11 @@ fi
 
 SDK_VER="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo "14.0")"
 SDK_BUILD="$(xcrun --sdk macosx --show-sdk-build-version 2>/dev/null || echo "23A344")"
-DT_XCODE="$(defaults read /Applications/Xcode.app/Contents/Info DTXcode 2>/dev/null || echo "1500")"
-DT_XCODE_BUILD="$(defaults read /Applications/Xcode.app/Contents/Info DTXcodeBuild 2>/dev/null || echo "15A240d")"
+# DTXcodeBuild must be the installed Xcode's own build (version.plist). Xcode's Info.plist
+# DTXcodeBuild names the internal build that compiled Xcode; App Store Connect rejects it (90301).
+XCODE_CONTENTS="$(dirname "$(xcode-select -p 2>/dev/null || echo /Applications/Xcode.app/Contents/Developer)")"
+DT_XCODE="$(plutil -extract DTXcode raw "$XCODE_CONTENTS/Info.plist" 2>/dev/null || echo "1500")"
+DT_XCODE_BUILD="$(plutil -extract ProductBuildVersion raw "$XCODE_CONTENTS/version.plist" 2>/dev/null || echo "15A240d")"
 OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "23A344")"
 
 cat > "$app/Contents/Info.plist" <<PLIST
@@ -46,7 +49,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleLocalizations</key>
   <array>
     <string>zh-Hans</string>
-    <string>en</string>
   </array>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
@@ -69,6 +71,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>DTSDKName</key><string>macosx$SDK_VER</string>
   <key>DTXcode</key><string>$DT_XCODE</string>
   <key>DTXcodeBuild</key><string>$DT_XCODE_BUILD</string>
+  <key>ITSAppUsesNonExemptEncryption</key><false/>
   <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>

@@ -40,6 +40,14 @@ detect_identity() {
   echo "-"
 }
 
+# notarytool can exit 0 for a rejected submission, so require an explicit "Accepted".
+notarize() {
+  local log
+  log="$(xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1)" || { echo "$log" >&2; return 1; }
+  echo "$log"
+  grep -q "status: Accepted" <<<"$log" || { echo "error: Apple did not accept $1" >&2; return 1; }
+}
+
 IDENTITY="$(detect_identity)"
 echo "==> Selected Code Signing Identity: $IDENTITY"
 
@@ -55,7 +63,15 @@ codesign -dvvv "$APP_PATH" 2>&1 | grep -E "Authority=|TeamIdentifier=|Timestamp=
 if [[ "$IDENTITY" == Developer\ ID\ Application:* ]]; then
   if [[ -n "${NOTARY_PROFILE:-}" ]]; then
     echo "==> Submitting $ZIP_PATH for Apple Notarization using profile '$NOTARY_PROFILE'..."
-    xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+    notarize "$ZIP_PATH"
+    # Bare executables cannot be stapled; Gatekeeper looks their ticket up online.
+    echo "==> Submitting the command-line binaries for Apple Notarization..."
+    CLI_TMP="$(mktemp -d)"
+    trap 'rm -rf "$CLI_TMP"' EXIT
+    mkdir "$CLI_TMP/cli"
+    tar -C "$CLI_TMP/cli" -xzf "$ROOT_DIR/dist/spotpinyin-macos-universal.tar.gz" bin libexec
+    ditto -c -k "$CLI_TMP/cli" "$CLI_TMP/cli.zip"
+    notarize "$CLI_TMP/cli.zip"
     echo "==> Stapling notarization ticket to SpotPinyin.app..."
     xcrun stapler staple "$APP_PATH"
     xcrun stapler validate "$APP_PATH"

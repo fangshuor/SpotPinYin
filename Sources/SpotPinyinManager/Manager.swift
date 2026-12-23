@@ -163,6 +163,11 @@ struct Manager: App {
                     Button("搜索应用") { delegate.requestedAction = .focusSearch }
                         .keyboardShortcut("f", modifiers: .command)
                 }
+                // App Review 5.1.1(i): the privacy policy must be reachable from inside the app.
+                CommandGroup(replacing: .help) {
+                    Link("使用帮助与支持", destination: URL(string: "https://github.com/fangshuor/SpotPinYin/blob/main/SUPPORT.md")!)
+                    Link("隐私政策", destination: URL(string: "https://github.com/fangshuor/SpotPinYin/blob/main/PRIVACY.md")!)
+                }
             }
     }
 }

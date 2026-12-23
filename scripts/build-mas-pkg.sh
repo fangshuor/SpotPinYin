@@ -76,23 +76,28 @@ INCLUDE_LAUNCHER=0 \
 CODESIGN_IDENTITY="-" \
 "$ROOT_DIR/scripts/bundle-manager.sh" "$BIN_DIR" "$MAS_APP" "$VERSION"
 
-# Ensure Mach-O LC_BUILD_VERSION records the exact active macOS SDK version on both slices (ITMS-90725 compliance)
+# Both slices must record the active macOS SDK (ITMS-90725). The linker normally does this already;
+# rewrite only when it did not, because vtool drops the linker's own tool record.
 EXEC_BIN="$MAS_APP/Contents/MacOS/SpotPinyinManager"
-TMP_ARM="$OUT_DIR/.arm64.slice"
-TMP_X86="$OUT_DIR/.x86_64.slice"
-lipo "$EXEC_BIN" -thin arm64 -output "$TMP_ARM"
-lipo "$EXEC_BIN" -thin x86_64 -output "$TMP_X86"
-xcrun vtool -set-build-version macos 13.0 "$SDK_VER" -replace -output "$TMP_ARM" "$TMP_ARM"
-xcrun vtool -set-build-version macos 13.0 "$SDK_VER" -replace -output "$TMP_X86" "$TMP_X86"
-lipo -create "$TMP_ARM" "$TMP_X86" -output "$EXEC_BIN"
-rm -f "$TMP_ARM" "$TMP_X86"
+SLICE_SDKS="$(xcrun vtool -show-build "$EXEC_BIN" | awk '$1 == "sdk" { print $2 }' | sort -u)"
+if [[ "$SLICE_SDKS" != "$SDK_VER" ]]; then
+  TMP_ARM="$OUT_DIR/.arm64.slice"
+  TMP_X86="$OUT_DIR/.x86_64.slice"
+  lipo "$EXEC_BIN" -thin arm64 -output "$TMP_ARM"
+  lipo "$EXEC_BIN" -thin x86_64 -output "$TMP_X86"
+  xcrun vtool -set-build-version macos 13.0 "$SDK_VER" -replace -output "$TMP_ARM" "$TMP_ARM"
+  xcrun vtool -set-build-version macos 13.0 "$SDK_VER" -replace -output "$TMP_X86" "$TMP_X86"
+  lipo -create "$TMP_ARM" "$TMP_X86" -output "$EXEC_BIN"
+  rm -f "$TMP_ARM" "$TMP_X86"
+fi
 
 MERGED_ENTITLEMENTS="$OUT_DIR/.merged-mas.entitlements"
 cp "$BASE_ENTITLEMENTS" "$MERGED_ENTITLEMENTS"
 
 if [[ -n "$RESOLVED_PROFILE" ]]; then
   echo "    Embedding provisioning profile: $RESOLVED_PROFILE"
-  cp "$RESOLVED_PROFILE" "$MAS_APP/Contents/embedded.provisionprofile"
+  # Copy bytes only: cp would also carry over the download's extended attributes.
+  cat "$RESOLVED_PROFILE" > "$MAS_APP/Contents/embedded.provisionprofile"
   python3 - "$RESOLVED_PROFILE" "$MERGED_ENTITLEMENTS" <<'PY'
 import plistlib, subprocess, sys
 prof_raw = subprocess.check_output(["security", "cms", "-D", "-i", sys.argv[1]])
@@ -108,6 +113,10 @@ with open(sys.argv[2], "wb") as f:
 PY
 fi
 
+# A browser-downloaded profile carries com.apple.quarantine, which App Store Connect rejects (91109).
+# Strip extended attributes before signing so the signature covers the final files.
+xattr -cr "$MAS_APP"
+
 echo "==> [3/4] Signing with App Sandbox & Team entitlements ($APP_IDENTITY)..."
 SIGN_ARGS=(--force --entitlements "$MERGED_ENTITLEMENTS" --sign "$APP_IDENTITY")
 if [[ "$APP_IDENTITY" != "-" ]]; then
@@ -119,6 +128,11 @@ rm -f "$MERGED_ENTITLEMENTS"
 codesign --verify --deep --strict --verbose=2 "$MAS_APP"
 echo "    Verified embedded Sandbox & App Store entitlements:"
 codesign -d --entitlements :- "$MAS_APP" 2>/dev/null | plutil -p -
+
+if xattr -r "$MAS_APP" | grep -q com.apple.quarantine; then
+  echo "error: quarantined files remain in $MAS_APP" >&2
+  exit 1
+fi
 
 PKG_PATH="$OUT_DIR/SpotPinyin-MAS-$VERSION.pkg"
 echo "==> [4/4] Building signed Mac App Store installer package ($PKG_PATH)..."
